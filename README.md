@@ -27,7 +27,8 @@ EchoTeam 的模型里 Agent 就是 `Member`：
 ```
 
 完整设计见 [`docs/architecture.md`](docs/architecture.md)，线协议见
-[`docs/protocol.md`](docs/protocol.md)。
+[`docs/protocol.md`](docs/protocol.md)，**接入一个 Agent** 见
+[`docs/agent-integration.md`](docs/agent-integration.md)。
 
 ## 快速开始
 
@@ -57,7 +58,8 @@ cd ../EchoTeamClient && npm install && npm run dev   # http://localhost:5173
 crates/
 ├── echoteam-domain/      领域模型 + 线协议 + 存储 + 鉴权（零网络依赖，13 个单测）
 ├── echoteam-server/      axum 装配：HTTP API、/ws（人类）、/ws/agent（Agent 网关）
-└── echoteam-agent-demo/  示例 Agent：流式 + 推理 + 工具调用 + 取消
+├── echoteam-agent-sdk/   接入 SDK：连接/注册/重连 + begin→delta→end 时序
+└── echoteam-agent-demo/  示例 Agent（用 SDK 实现）：流式 + 推理 + 工具调用 + 取消
 scripts/e2e.mjs           端到端验证脚本（26 项检查）
 docs/                     架构与协议
 ```
