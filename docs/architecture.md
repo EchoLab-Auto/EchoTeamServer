@@ -6,7 +6,7 @@
 
 | 仓库 | 角色 | 技术 |
 | --- | --- | --- |
-| `EchoTeamServer` | 服务端：HTTP API + 人类客户端 WS + Agent 网关 WS | Rust / axum / tokio |
+| `EchoTeamServer` | 服务端：HTTP API + 人类客户端 WS + Agent 网关 WS + SQLite | Rust / axum / tokio / rusqlite |
 | `EchoTeamClient` | 客户端：Web 前端 | Vue 3 + Vite + `@echolab-auto/ui-frame` |
 | `ui-frame` | UI 组件库（新拟态），`chat` 子模块提供聊天原子 | 外部依赖，不在本项目管理 |
 
@@ -14,9 +14,11 @@
 
 ```text
 crates/
-├── echoteam-domain/      领域模型 + 线协议 + 存储 + 鉴权（零网络依赖）
-├── echoteam-server/      axum 装配：路由、两个 WS 端点、派发
-└── echoteam-agent-demo/  示例 Agent（演示流式 / 推理 / 工具调用）
+├── echoteam-domain/      领域模型 + 线协议 + SQLite 存储 + 鉴权（零网络依赖）
+├── echoteam-server/      axum 装配：路由、两个 WS 端点、派发、审批、审计、
+│                         Webhook worker、Web Push、通话信令
+├── echoteam-agent-sdk/   接入 SDK（连接/重连 + 流式时序 + 审批等待）
+└── echoteam-agent-demo/  示例 Agent（流式 / 推理 / 工具调用 / 审批 / 取消）
 ```
 
 ## 2. 核心立场：Agent 是一等成员
@@ -44,19 +46,39 @@ crates/
 ## 3. 数据模型
 
 ```text
-Workspace ──* Member        (kind: human | agent)
-          ──* Channel        (kind: public | private | dm)
-                ──* Message  (blocks: text | reasoning | tool | notice | attachment)
+Workspace ──* Member        (kind: human | agent；role: owner|admin|member|guest)
+          ──* Channel        (kind: public | private | dm；encrypted: bool)
+                ──* Message  (blocks: text | reasoning | tool | notice | attachment | encrypted)
+                      ──* Attachment
+          ──* ReadCursor / Approval / AuditEntry / Webhook / ChannelKey / Call
 ```
 
-- **Message 的内容是 `Block[]`**：一条消息可以由"一段思考 + 一次工具调用 +
-  一段回答"组成。这让流式输出、工具状态流转、可折叠渲染都成为一等能力。
-- **seq 是频道内单调递增水位**：客户端据此排序、补拉、计算未读。
-- **持久化是整份 JSON 文档**（`data/echoteam.json`，原子写）。`Store` 把
-  持久化关在 `RwLock + tmp→fsync→rename` 的壳里，领域操作是 `Document`
-  上的纯方法，M2 换 SQLite 时不影响协议层。
+**存储是 SQLite（WAL）**，不再是"整份 JSON 在内存"：
 
-## 4. 两条连接
+- 消息按 `(channel_id, seq)` 建唯一索引，`seq` 在事务里分配（读水位 → +1 → 写回 → 插消息），
+  并发发送不会撞号；
+- 搜索用 `LIKE '%词%'` 而不是 FTS5——FTS5 对中文没有分词（整句变成一个 token），
+  而 `LIKE` 的中文子串匹配天然正确，单工作区十万条量级足够快；
+- 结构化字段（blocks / agent_profile / detail）存 JSON 文本：它们的形状随协议演进，
+  拆成列会让每次加字段都变成一次迁移；
+- 需要按值过滤的字段（`role` / `kind` / `state` / `seq`）才拆列并加索引。
+
+## 4. 权限模型
+
+判定集中在 `crates/echoteam-server/src/permissions.rs`，**只此一处**：
+
+| 能力 | owner | admin | member | guest |
+| --- | :-: | :-: | :-: | :-: |
+| 改工作区 / 转移所有权 | ✓ | | | |
+| 管成员 / 频道 / Webhook / 审计 / Agent | ✓ | ✓ | | |
+| 建频道 / 建单聊 | ✓ | ✓ | ✓ | |
+| 发消息 / 上传附件 | ✓ | ✓ | ✓ | ✓¹ |
+
+¹ 访客只能在被邀请的频道里发言，公开频道对访客只读。
+
+频道级：公开频道全员可读；私有/DM 必须是成员；归档频道只对管理员可见。
+
+## 5. 两条连接
 
 ```text
 人类客户端 ──WS /ws?token=…──►  Hub ──► 按频道成员广播
@@ -79,7 +101,7 @@ Agent      ──WS /ws/agent───►  Hub ──► task 派发 / 流式回
         MessageState   ◄── End ─────────────────┘
 ```
 
-## 5. 鉴权
+## 6. 鉴权
 
 - 人类：`POST /api/auth/login` → HMAC 签名的自包含令牌（`member_id|exp|nonce`），
   重启不失效；密码用 PBKDF2-lite（sha256 迭代 + 每用户盐），
@@ -87,21 +109,25 @@ Agent      ──WS /ws/agent───►  Hub ──► task 派发 / 流式回
 - Agent：一次性下发明文令牌（库中只存 sha256），连接时首帧 `register`。
 - 所有比较走常量时间实现。
 
-## 6. 路线图
+## 7. 路线图
 
 | 里程碑 | 内容 | 状态 |
 | --- | --- | --- |
-| **M0** | 登录 / 频道 / 消息 / 流式 Block / Agent 网关 / 示例 Agent / Web 客户端 | 本次 |
-| M1 | 未读与已读、消息搜索、消息编辑撤回、改密、成员管理、附件上传 | 计划 |
-| M2 | SQLite 存储、Agent 工具审批流、多轮会话上下文、Agent 互相 @ | 计划 |
-| M3 | 多工作区、权限模型、审计日志、Webhook 与外部系统集成 | 计划 |
-| M4 | 端到端加密、离线推送、音视频（远期） | 愿景 |
+| **M0** | 登录 / 频道 / 消息 / 流式 Block / Agent 网关 / 示例 Agent / Web 客户端 | 完成 |
+| **M1** | 未读与已读、消息搜索、编辑撤回、改密、成员管理、附件上传（磁盘 + 配额 + sha256） | 完成 |
+| **M2** | SQLite 存储、Agent 工具审批流（阻塞等待 + 超时作废）、多轮上下文（history + thread + turn_index）、Agent 互相 @（深度 ≤ 3） | 完成 |
+| **M3** | 多工作区（工作区内独立身份）、四级角色 + 频道级权限、审计日志（20 类动作）、Webhook（签名防重放 + 退避重试） | 完成 |
+| **M4** | E2EE 加密频道（密钥信箱 + 密文消息）、离线推送（VAPID/ES256 + RFC 8291）、音视频信令（WebRTC SDP/ICE 转发） | 完成 |
+| M5 | 令牌版本号（改密即失效）、速率限制、审计轮转、E2EE 密钥备份、SFU 多人通话 | 计划 |
 
-## 7. 已知取舍（M0 明确不做）
+## 8. 已知取舍
 
-- **单进程、单工作区**：`Document` 里只有一份 workspace；多租户要按
-  `workspace_id` 分文档。
-- **存储全量在内存**：适合中小团队与调试，消息表上万条后要换 SQLite。
-- **无消息级权限**：私有频道靠成员关系，频道内不再细分。
-- **Agent 重连竞争**：同一 Agent 重连时旧连接的收尾可能误删新连接，
-  代价是漏收一条任务（见 `hub.rs` 注释）。
+- **单进程**：所有状态在进程内（Hub/通话参与者/审批等待）。多实例需要外部
+  消息总线与粘性路由，不在当前范围。
+- **令牌无状态**：改密不会让旧令牌失效（见 `docs/operations.md`）。
+- **无速率限制 / 无 HTTPS**：生产必须由反向代理承担。
+- **E2EE 的代价**：Agent 不能进加密频道、新成员需在线成员补发密钥、
+  换设备历史不可读。这些是密码学约束，不是实现偷懒。
+- **通话是 P2P**：跨 NAT 需自建 TURN；>4 人需要 SFU（未做）。
+- **搜索是 LIKE**：没有相关性排序、没有分词；中文子串可用，英文词形变化搜不到。
+- **审计不轮转**：`audit_log` 会一直长，需要定期归档（未做）。

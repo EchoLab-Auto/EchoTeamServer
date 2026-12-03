@@ -60,8 +60,9 @@ crates/
 ├── echoteam-server/      axum 装配：HTTP API、/ws（人类）、/ws/agent（Agent 网关）
 ├── echoteam-agent-sdk/   接入 SDK：连接/注册/重连 + begin→delta→end 时序
 └── echoteam-agent-demo/  示例 Agent（用 SDK 实现）：流式 + 推理 + 工具调用 + 取消
-scripts/e2e.mjs           端到端验证脚本（26 项检查）
-docs/                     架构与协议
+scripts/e2e.mjs           端到端：账号/工作区/频道/消息/未读/搜索/附件
+scripts/e2e-m2m4.mjs      端到端：审批/多轮/权限/审计/Webhook/E2EE/推送/通话
+docs/                     架构、协议、Agent 接入、运维与安全
 ```
 
 ## 配置
@@ -77,6 +78,9 @@ docs/                     架构与协议
 | `ECHOTEAM_DEMO_AGENT` | `true` | 是否创建示例 Agent `echo` |
 | `ECHOTEAM_TOKEN_TTL_SECS` | `604800` | 登录令牌有效期 |
 | `ECHOTEAM_WEB_DIR` | `web/dist` | 前端构建产物目录（存在 `index.html` 时同源托管） |
+| `ECHOTEAM_MAX_UPLOAD_MB` | `25` | 单附件上限 |
+| `ECHOTEAM_QUOTA_MB` | `2048` | 工作区附件总配额 |
+| `ECHOTEAM_APPROVAL_TIMEOUT_SECS` | `600` | 工具审批超时（超时视为拒绝） |
 | `ECHOTEAM_LOG` | `echoteam_server=info` | 日志过滤 |
 
 > `data/` 与 `echoteam.config.json` 含密钥，已在 `.gitignore` 中排除。
@@ -95,22 +99,29 @@ ECHOTEAM_WEB_DIR=../EchoTeamClient/dist cargo run --release -p echoteam-server
 ## 测试
 
 ```bash
-cargo test --workspace     # 领域层单测 + 协议形状测试
-node scripts/e2e.mjs       # 端到端（需要 server + agent 已在跑）
+cargo test --workspace          # domain 33 + server 51 + SDK doctest
+node scripts/e2e.mjs            # 端到端 M0+M1（需要 server + agent 在跑）
+node scripts/e2e-m2m4.mjs       # 端到端 M2-M4（会自己起一个本地 Webhook 接收端）
 ```
 
 ## 路线图
 
 | 里程碑 | 内容 | 状态 |
 | --- | --- | --- |
-| **M0** | 登录 / 频道 / 消息 / 流式 Block / Agent 网关 / 示例 Agent / Web 客户端 | 已完成 |
-| M1 | 未读与已读、搜索、编辑撤回、改密、成员管理、附件上传 | 计划 |
-| M2 | SQLite 存储、工具审批流、多轮上下文、Agent 互相 @ | 计划 |
-| M3 | 多工作区、权限模型、审计日志、Webhook 集成 | 计划 |
-| M4 | 端到端加密、离线推送、音视频 | 愿景 |
+| **M0** | 登录 / 频道 / 消息 / 流式 Block / Agent 网关 / 示例 Agent / Web 客户端 | 完成 |
+| **M1** | 未读与已读、搜索、编辑撤回、改密、成员管理、附件上传 | 完成 |
+| **M2** | SQLite 存储、工具审批流、多轮上下文、Agent 互相 @ | 完成 |
+| **M3** | 多工作区、权限模型、审计日志、Webhook 集成 | 完成 |
+| **M4** | E2EE 加密频道、离线推送、音视频信令 | 完成 |
+| M5 | 令牌版本号、速率限制、审计轮转、E2EE 密钥备份、SFU | 计划 |
 
-## 已知取舍（M0）
+## 已知取舍
 
-- 单进程、单工作区；存储全量在内存后整份 JSON 落盘（上万条消息后换 SQLite）。
-- 无消息级权限：私有频道靠成员关系，频道内不再细分。
-- 同一 Agent 重连时旧连接的收尾可能误删新连接（代价是漏收一条任务）。
+完整清单见 [`docs/architecture.md`](docs/architecture.md#8-已知取舍) 与
+[`docs/operations.md`](docs/operations.md#安全模型)。最要紧的几条：
+
+- **单进程**：状态都在进程内，多实例需要外部总线。
+- **无速率限制、无 HTTPS**：生产必须由反向代理承担。
+- **改密不会让旧令牌失效**（自包含令牌的代价；M5 加 token_version）。
+- **E2EE 的代价**：Agent 不能进加密频道、新成员需在线成员补发密钥、换设备历史不可读。
+- **通话是 P2P**：跨 NAT 需自建 TURN，>4 人需 SFU。

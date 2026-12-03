@@ -43,6 +43,8 @@
 ```json
 {
   "id": "chn_9a2b...",
+  "workspace_id": "wsp_...",
+  "encrypted": false,           // M4：加密频道（服务端只存密文，Agent 不得加入）
   "name": "general",
   "topic": "",
   "kind": "public",             // "public" | "private" | "dm"
@@ -64,7 +66,7 @@
   "seq": 13,
   "sender_id": "agt_...",
   "blocks": [ /* Block[] */ ],
-  "state": "final",             // "streaming" | "final" | "cancelled" | "failed"
+  "state": "final",             // streaming | final | cancelled | failed | deleted（撤回）
   "created_at": 1764720006000,
   "updated_at": 1764720009000,
   "reply_to": null,
@@ -72,7 +74,10 @@
     "agent_run": { "agent_id": "agt_...", "task_id": "tsk_...", "model": "echoteam-demo-v1" },
     "mentions": ["agt_..."],
     "client_msg_id": null
-  }
+  },
+  "depth": 0,                   // M2：Agent 触发链深度（服务端上限 3）
+  "edited_at": null,            // 最后一次编辑时间（毫秒）
+  "deleted_at": null            // 撤回时间；撤回后 blocks 只剩一条 notice
 }
 ```
 
@@ -83,7 +88,9 @@ Block 是 tagged union：
 { "type": "reasoning", "text": "先读代码再回答…" }
 { "type": "tool", "call_id": "c1", "name": "search", "input": "q=x", "output": "3 条结果", "status": "succeeded" }
 { "type": "notice", "text": "任务失败：超时" }
-{ "type": "attachment", "name": "a.png", "url": "/media/a.png", "mime": "image/png", "size": 1024 }
+{ "type": "attachment", "name": "a.png", "url": "/api/attachments/att_.../a.png", "mime": "image/png", "size": 1024 }
+// M4 E2EE：加密频道里的正文块。服务端只搬运，不解密也不校验内容。
+{ "type": "encrypted", "ciphertext": "base64url", "nonce": "base64url", "key_version": 1 }
 ```
 
 `tool.status`: `"running" | "succeeded" | "failed"`；`error` 可选。
@@ -112,8 +119,41 @@ Block 是 tagged union：
 | POST | `/api/agents` | 仅工作区所有者；返回一次性明文 `token` |
 | GET | `/api/channels` | 我可见的 `Channel[]` |
 | POST | `/api/channels` | `{name, topic?, kind?, member_ids?}` |
-| GET | `/api/channels/{id}/messages?before_seq=&limit=` | `{channel_id, messages, has_more}`（升序） |
+| GET | `/api/channels/{id}/messages?before_seq=&limit=` | `{channel_id, messages, has_more}`（升序；拉取即标记已读） |
 | POST | `/api/channels/{id}/messages` | `{blocks?, text?, reply_to?, client_msg_id?}` → `Message` |
+| PATCH | `/api/channels/{id}` | `{name?, topic?, pinned?, archived?}`（改名/归档需管理员） |
+| DELETE | `/api/channels/{id}` | 需管理员 |
+| POST | `/api/channels/{id}/members` | `{member_ids}` |
+| DELETE | `/api/channels/{id}/members/{member_id}` | 移除成员（公开频道只能退自己） |
+| GET | `/api/channels/{id}/unread` | `{channel_id, count, first_seq, read_seq}` |
+| GET | `/api/unread` | `UnreadCount[]`（可见频道的未读汇总） |
+| GET | `/api/search?q=&limit=&channel_id=` | `[{message, channel}]`（只在可见频道内搜，`q` 至少 2 字符） |
+| PATCH | `/api/messages/{id}` | `{blocks}` → `Message`（只能编辑自己的、已完成的消息） |
+| DELETE | `/api/messages/{id}` | 撤回（软删：正文清空、`seq` 保留、`state=deleted`） |
+| GET | `/api/messages/{id}/replies` | `Message[]`（线程回复） |
+| GET/PATCH | `/api/me` | 读/改自己的资料（`display_name` / `title` / `avatar`） |
+| POST | `/api/me/password` | `{current_password, new_password}`（新密码 ≥ 8 字符） |
+| GET/POST | `/api/workspaces` | 列出我的身份 / 新建工作区 `{name, with_demo_agent?}` |
+| POST | `/api/auth/switch` | `{workspace_id}` → 换身份的新令牌 |
+| POST | `/api/members` | 邀请成员 `{username, display_name?, role?, password?}` → `{member, password?}`（密码只回一次） |
+| PATCH/DELETE | `/api/members/{id}` | 改资料/角色/停用；移除成员 |
+| POST | `/api/members/{id}/transfer` | 转移所有权（仅 owner） |
+| POST | `/api/agents` | 创建 Agent → `{me, token}`（token 只回一次） |
+| PATCH | `/api/agents/{id}` | 改档案/能力/工具/订阅 |
+| POST | `/api/agents/{id}/token` | 轮换令牌（旧令牌立即失效并断开旧连接） |
+| GET | `/api/approvals?status=` | `ApprovalView[]` |
+| POST | `/api/approvals/{id}` | `{approved, note?}` → `ApprovalView`（只能决定 pending 的） |
+| GET | `/api/audit?action=&actor_id=&limit=&before_id=` | `AuditEntry[]`（需管理员） |
+| GET/POST | `/api/webhooks` | 列/建 Webhook（`{url, events[]}`，创建时返回 secret） |
+| DELETE/PATCH | `/api/webhooks/{id}` | 删除 / 启停 |
+| POST | `/api/attachments?filename=&channel_id=` | 裸 body 上传 → `{attachment, url}` |
+| GET | `/api/attachments/{id}/{name}` | 下载（也可用 `?token=` 鉴权） |
+| DELETE | `/api/attachments/{id}` | 删除未随消息发送的附件 |
+| GET | `/api/storage` | `{used_bytes, quota_bytes, max_upload_bytes}` |
+| GET | `/api/push/vapid` | `{enabled, public_key, subject, subscriptions}` |
+| POST/DELETE | `/api/push/subscriptions` | 注册 / 取消 Web Push 订阅 |
+| GET/PUT | `/api/e2ee/identity` | 列出成员公钥 / 上传自己的公钥 |
+| GET/PUT | `/api/e2ee/channels/{id}/keys` | 取/存频道密钥信封（`{keys: [{member_id, wrapped_key}]}`） |
 
 创建 Agent：
 
@@ -140,6 +180,12 @@ POST /api/agents
   "reply_to": null, "client_msg_id": "local-1" }
 { "type": "edit",        "message_id": "msg_…", "blocks": [ {"type":"text","text":"改过"} ] }
 { "type": "cancel",      "message_id": "msg_…" }
+{ "type": "recall",      "message_id": "msg_…" }          // M1：撤回
+{ "type": "load_more",   "channel_id": "chn_…", "before_seq": 42, "limit": 40 }
+{ "type": "call_start",  "channel_id": "chn_…", "kind": "audio" }   // M4
+{ "type": "call_accept", "call_id": "call_…" }
+{ "type": "call_signal", "call_id": "call_…", "payload": { "kind": "offer", "sdp": "…" } }
+{ "type": "call_end",    "call_id": "call_…" }
 { "type": "typing",      "channel_id": "chn_…" }
 { "type": "read",        "channel_id": "chn_…", "seq": 12 }
 { "type": "ping" }
@@ -163,6 +209,13 @@ POST /api/agents
 { "type": "channel_changed", "channel": Channel }
 { "type": "typing", "channel_id": "chn_…", "member_id": "usr_…" }
 { "type": "ack", "client_msg_id": "local-1", "message_id": "msg_…" }
+{ "type": "member_changed", "member": Member }
+{ "type": "member_removed", "member_id": "usr_…" }
+{ "type": "approval_requested", "approval": ApprovalView }   // M2
+{ "type": "approval_decided",   "approval": ApprovalView }
+{ "type": "unread_summary", "counts": [{ "channel_id": "chn_…", "count": 3, "first_seq": 12 }] }
+{ "type": "call_state",  "call": CallView }                   // M4
+{ "type": "call_signal", "call_id": "call_…", "from": "usr_…", "payload": { … } }
 { "type": "error", "code": "agent_offline", "message": "Echo 当前不在线，…" }
 { "type": "pong" }
 ```
@@ -231,3 +284,125 @@ POST /api/agents
 
 握手帧 `hello` / `registered` 都带 `protocol_version`。客户端发现与自己编译期
 常量不一致时应当明确提示"服务端协议版本不匹配"，而不是继续跑。
+
+---
+
+## 5. 审批视图（M2）
+
+```json
+{
+  "id": "apr_...",
+  "channel_id": "chn_...",
+  "message_id": "msg_...",
+  "agent_id": "agt_...",
+  "tool_name": "cleanup",
+  "tool_input": "清理 /tmp 下 30 天前的临时文件",
+  "call_id": "call-approve",
+  "reason": "会删除文件",
+  "status": "pending",
+  "requested_at": 1796279490932,
+  "decided_at": null,
+  "decided_by": null,
+  "note": null
+}
+```
+
+`call_id` 是 **Agent 侧**的工具调用 id，与消息里 `ToolBlock.call_id` 对应。
+服务端回传审批结果时必须用它（用 `tool_name` 会在同一工具被调用两次时串号）。
+
+状态机：`pending → approved | rejected | expired`。只有 `pending` 能被决定；
+超时（默认 600s）与 Agent 断线都会转 `expired` 并通知 Agent 视为拒绝。
+
+## 6. 未读（M1）
+
+未读 = 该频道 `seq > 我的读游标` 且**不是我自己发的**且未撤回的消息数。
+
+读游标只前移不回退，来源有两处：
+- 拉历史（`GET /messages`）或 `subscribe` 补发时自动推进到最新一条；
+- 客户端显式 `{type:'read', channel_id, seq}`。
+
+服务端在连接建立、订阅、读游标变化、发消息后推 `unread_summary`，
+前端不必轮询。
+
+## 7. E2EE 加密频道（M4）
+
+服务端是**密钥信箱**，全程不接触明文：
+
+```
+① 每个成员生成 ECDH P-256 密钥对，公钥上传 PUT /api/e2ee/identity
+② 建频道时 encrypted=true（必须是 private 或 dm；Agent 不能加入）
+③ 创建者生成 32 字节 channelKey，对每个成员：
+     ECDH(我的私钥, 成员公钥) → HKDF → AES-GCM 包住 channelKey
+     PUT /api/e2ee/channels/{id}/keys  [{member_id, wrapped_key}]
+④ 发消息：AES-GCM(channelKey, 明文, 随机 IV) → {type:'encrypted', ciphertext, nonce, key_version}
+⑤ 收消息：拉 keys → 找自己那份 → 用自己私钥解包 → 得到 channelKey → 解密
+```
+
+服务端只做三件校验：频道确实加密、目标必须是频道成员、信封长度合理。
+它**不解析**信封内容——解析会诱导它去理解密钥格式，那是把加密逻辑泄漏到服务端。
+
+代价（协议层无法回避）：
+1. Agent 不能参与加密频道（服务端没有私钥，给不出明文上下文）；
+2. 新成员加入需要一名在线成员补发信封，否则该成员读不到历史；
+3. 私钥在浏览器本地，换设备 = 历史不可读（除非做密钥备份）。
+
+`missing_members` 字段列出还没有信封的成员，前端据此提示"需要一名在线成员补发密钥"。
+
+## 8. Webhook（M3）
+
+投递是**排队 + 后台 worker**（默认 5 秒轮询），不在发消息的请求路径上。
+
+```http
+POST <你的 url>
+content-type: application/json
+x-echoteam-timestamp: 1796279490932
+x-echoteam-signature: sha256=<hex hmac_sha256(secret, "<timestamp>.<body>")>
+user-agent: EchoTeam-Webhook/1
+
+{"event":"message.create","workspace_id":"wsp_...","delivered_at":1796279490932,"data":{...}}
+```
+
+验签要点：
+1. 用 `timestamp + "." + body` 做 HMAC（不是只签 body——否则旧请求可被重放）；
+2. 时间戳与当前时间差超过 5 分钟视为无效；
+3. 比较用常量时间。
+
+**不跟随重定向**：订阅方返回 302 到内网地址时，跟随会让服务端变成 SSRF 跳板。
+
+失败重试：10s → 20s → 40s → 80s，5 次后放弃（`status` 记最后一次的 HTTP 码或 -1）。
+2xx 视为成功。
+
+## 9. 离线推送（M4）
+
+VAPID（ES256 JWT）+ RFC 8291 `aes128gcm` 加密，载荷：
+
+```json
+{"title":"张三 · general","body":"消息前 80 字…","url":"/c/chn_...","tag":"chn_..."}
+```
+
+- 服务端只在**该成员没有在线连接**时推送（在线的人 WS 已经收到）；
+- 加密频道的推送正文是"（加密消息，请在应用内查看）"——服务端读不到明文；
+- 4xx 响应视为订阅失效，服务端自动删除该订阅；
+- VAPID 私钥落配置文件（0600），轮换会让所有既有订阅失效，所以运行期不提供轮换接口。
+
+## 10. 通话信令（M4）
+
+服务端只做三件事：记录"某频道有一通电话"、原样转发 SDP/ICE、超时清理。
+
+```json
+// 客户端 → 服务端
+{"type":"call_start","channel_id":"chn_...","kind":"audio"}
+{"type":"call_accept","call_id":"call_..."}
+{"type":"call_signal","call_id":"call_...","payload":{"kind":"offer","sdp":"v=0..."}}
+{"type":"call_end","call_id":"call_..."}
+
+// 服务端 → 频道成员
+{"type":"call_state","call":{"id":"call_...","state":"ringing","participants":["usr_..."]}}
+{"type":"call_signal","call_id":"call_...","from":"usr_...","payload":{...}}
+```
+
+- 同一频道同时只允许一通（`ringing` 或 `active`）；
+- 第二个人 `call_accept` 后转 `active`；
+- `ringing` 超过 60 秒自动 `ended`（避免"永远响着"）；
+- `payload` 服务端**不解析**——它是 WebRTC 的不透明数据，掺和进去只会让协议跟着 WebRTC 版本走；
+- 媒体是 P2P：同机/同局域网直连，跨 NAT 需要部署 TURN（客户端配置，服务端不管）。
