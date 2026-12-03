@@ -130,13 +130,16 @@ impl Store {
     // ───────────────── 成员 ─────────────────
 
     pub fn member(&self, id: &str) -> Option<Member> {
-        self.query_one(
+        let r = self.query_one(
             &format!("SELECT {MEMBER_COLS} FROM members WHERE id = ?1"),
             [id],
             map_member,
-        )
-        .ok()
-        .flatten()
+        );
+        #[cfg(debug_assertions)]
+        if let Err(e) = &r {
+            eprintln!("[store] member({id}) 失败: {e}");
+        }
+        r.ok().flatten()
     }
 
     pub fn member_by_username(&self, workspace_id: &str, username: &str) -> Option<Member> {

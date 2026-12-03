@@ -169,6 +169,7 @@ impl Member {
 
 /// Agent 的静态档案（持久化部分）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AgentProfile {
     #[serde(default)]
     pub description: String,
@@ -181,6 +182,12 @@ pub struct AgentProfile {
     /// 主动式 Agent 订阅的频道（非 `proactive` 的 Agent 靠 @ 唤起，无需订阅）。
     #[serde(default)]
     pub subscriptions: Vec<Id>,
+}
+
+impl Default for AgentProfile {
+    fn default() -> Self {
+        Self::new("")
+    }
 }
 
 impl AgentProfile {
@@ -196,7 +203,13 @@ impl AgentProfile {
 }
 
 /// 能力声明：客户端据此决定 UI 形态，服务端据此决定是否接受相应帧。
+///
+/// `#[serde(default)]` 挂在结构体上：**缺字段时用 `Default` 的对应值**，
+/// 而不是让整条成员记录解析失败。这是向后兼容的关键——M0 的 Agent 只写了
+/// `{"streaming":true}`，若这里要求全字段，`member()` 会返回 `None`，
+/// 表现为"成员明明在库里却查不到"，排查成本极高（踩过一次）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AgentCapabilities {
     /// 支持逐字流式增量。
     pub streaming: bool,
@@ -222,7 +235,8 @@ impl Default for AgentCapabilities {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AgentTool {
     pub name: String,
     #[serde(default)]
