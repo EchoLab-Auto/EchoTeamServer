@@ -5,7 +5,7 @@
 //! （历史 + 指令）。三个答案都在这里产生，WS 层与 HTTP 层共用同一份。
 
 use echoteam_domain::id::mint;
-use echoteam_domain::model::{Block, Channel, ChannelKind, Id, MemberKind, Message, Presence};
+use echoteam_domain::model::{Block, Channel, ChannelKind, Id, Message, Presence};
 use echoteam_domain::protocol::{AgentOutbound, AgentTask, ServerFrame, Trigger, TriggerKind};
 
 use crate::hub::TaskState;
@@ -14,7 +14,7 @@ use crate::state::AppState;
 /// 派发时附带给 Agent 的历史条数上限。
 pub const TASK_HISTORY_LIMIT: usize = 40;
 
-/// 把一条新消息广播给该频道的成员。
+/// 把一条新消息广播给该频道的成员，并通知旁听的主动式 Agent。
 pub fn announce_message(state: &AppState, message: &Message) {
     let members = channel_members(state, &message.channel_id);
     state.hub.send_to_members(
@@ -23,6 +23,30 @@ pub fn announce_message(state: &AppState, message: &Message) {
             message: message.clone(),
         },
     );
+    notify_proactive_agents(state, message);
+}
+
+/// 给订阅了该频道的主动式 Agent 推一份 `Message` 通知。
+///
+/// 与 `wake_agents` 的 `Task` 是两种东西：`Task` 要求响应，`Message` 只是
+/// 让旁听的 Agent 维持完整的频道上下文（它们可能在下一次被 @ 时需要历史）。
+fn notify_proactive_agents(state: &AppState, message: &Message) {
+    let targets = state.store.read(|doc| {
+        let Some(ch) = doc.channel(&message.channel_id) else {
+            return Vec::new();
+        };
+        doc.proactive_watchers(ch)
+    });
+    for agent_id in targets {
+        if agent_id == message.sender_id {
+            continue;
+        }
+        state
+            .hub
+            .send_to_agent(&agent_id, &AgentOutbound::Message {
+                message: message.clone(),
+            });
+    }
 }
 
 /// 把一条消息的整份新状态广播出去（编辑、工具状态变化）。
@@ -225,17 +249,13 @@ pub fn can_post(state: &AppState, member_id: &str, channel_id: &str) -> bool {
         let Some(ch) = doc.channel(channel_id) else {
             return false;
         };
-        let Some(m) = doc.member(member_id) else {
+        if doc.member(member_id).is_none() {
             return false;
-        };
-        // 被禁用的成员（M1 引入）与已删除成员在这里拦下
-        if m.kind == MemberKind::Human || m.kind == MemberKind::Agent {
-            match ch.kind {
-                ChannelKind::Public => true,
-                ChannelKind::Private | ChannelKind::Dm => ch.has_member(member_id),
-            }
-        } else {
-            false
+        }
+        match ch.kind {
+            ChannelKind::Public => true,
+            // 私有频道与单聊只对成员开放（频道成员关系是唯一判据，频道内不再细分）
+            ChannelKind::Private | ChannelKind::Dm => ch.has_member(member_id),
         }
     })
 }

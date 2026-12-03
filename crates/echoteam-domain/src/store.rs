@@ -418,6 +418,28 @@ impl Document {
         out
     }
 
+    /// 订阅了某频道的主动式 Agent（只用于推送 `Message` 通知帧，不参与唤醒）。
+    ///
+    /// 与 [`Self::agents_to_wake`] 的区别：这里返回的是"想旁听"的 Agent，它们
+    /// 收到消息不等于要回话——唤醒判定仍然只看 @ / DM / proactive 三条件。
+    pub fn proactive_watchers(&self, channel: &Channel) -> Vec<Id> {
+        self.members
+            .iter()
+            .filter(|m| m.is_agent())
+            .filter(|m| {
+                m.agent
+                    .as_ref()
+                    .map(|p| {
+                        p.capabilities.proactive
+                            && (p.subscriptions.is_empty()
+                                || p.subscriptions.contains(&channel.id))
+                    })
+                    .unwrap_or(false)
+            })
+            .map(|m| m.id.clone())
+            .collect()
+    }
+
     /// 校验 Agent 令牌，返回成员 id。
     pub fn agent_by_token_hash(&self, token_hash: &str) -> Option<&Member> {
         let cred = self

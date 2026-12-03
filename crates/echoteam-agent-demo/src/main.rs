@@ -35,14 +35,33 @@ async fn main() -> anyhow::Result<()> {
     let url = std::env::var("ECHOTEAM_AGENT_URL")
         .unwrap_or_else(|_| "ws://127.0.0.1:8787/ws/agent".to_string());
 
-    tracing::info!(%url, "连接 Agent 网关");
-    let (ws, _) = tokio_tungstenite::connect_async(&url).await?;
+    // 断线重连：Agent 是常驻进程，服务端重启/网络抖动都不该让它退化成
+    // "人肉重启"。退避上限 30s，成功连上后重置。
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        tracing::info!(%url, "连接 Agent 网关");
+        match run_session(&url, &token).await {
+            Ok(()) => {
+                tracing::info!("会话结束，1s 后重连");
+                backoff = Duration::from_secs(1);
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "会话失败，{}s 后重连", backoff.as_secs());
+            }
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+    }
+}
+
+/// 一次完整的连接生命周期：注册 → 收任务 → 处理 → 断开时返回。
+async fn run_session(url: &str, token: &str) -> anyhow::Result<()> {
+    let (ws, _) = tokio_tungstenite::connect_async(url).await?;
     let (mut sink, mut stream) = ws.split();
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<AgentInbound>();
-    // 先发注册帧
     out_tx.send(AgentInbound::Register {
-        token,
+        token: token.to_string(),
         capabilities: None,
         tools: None,
     })?;
@@ -88,7 +107,7 @@ async fn main() -> anyhow::Result<()> {
                                 cancelled.lock().await.insert(task_id);
                             }
                             Ok(AgentOutbound::Message { message }) => {
-                                tracing::debug!(id = %message.id, "频道消息（仅主动式 Agent 会收到）");
+                                tracing::debug!(id = %message.id, "频道消息（旁听）");
                             }
                             Ok(AgentOutbound::Error { code, message }) => {
                                 tracing::error!(%code, %message, "服务端错误");
