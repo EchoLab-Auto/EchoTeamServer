@@ -87,13 +87,19 @@ async fn main() -> anyhow::Result<()> {
         .layer(cors)
         .with_state(app_state.clone());
 
-    // 前端构建产物（可选）：存在 `web/dist` 时同源托管，找不到就只提供 API
-    let web_dist = std::path::PathBuf::from("web/dist");
+    // 前端构建产物（可选）：`web_dir` 配置优先，否则试默认位置 `web/dist`。
+    // 找不到就只提供 API——不要把"没有前端"当成错误，开发期本来就靠 vite 代理。
+    let web_dist = config
+        .web_dir
+        .clone()
+        .unwrap_or_else(|| std::path::PathBuf::from("web/dist"));
     if web_dist.join("index.html").exists() {
         tracing::info!(dir = %web_dist.display(), "托管前端静态资源");
         router = router.fallback_service(
             ServeDir::new(&web_dist).fallback(ServeFile::new(web_dist.join("index.html"))),
         );
+    } else {
+        tracing::info!(dir = %web_dist.display(), "未找到前端构建产物，仅提供 API");
     }
 
     let addr: SocketAddr = config

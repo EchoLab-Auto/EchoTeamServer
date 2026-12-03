@@ -28,6 +28,10 @@ pub struct Config {
     pub demo_agent: bool,
     /// 允许跨域的前端来源（开发期 vite 默认端口）。
     pub allowed_origins: Vec<String>,
+    /// 前端构建产物目录（含 `index.html`）。`None` = 试默认位置 `web/dist`，
+    /// 不存在就只提供 API。开发期用 vite 代理时不需要它。
+    #[serde(default)]
+    pub web_dir: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -45,6 +49,7 @@ impl Default for Config {
                 "http://localhost:5173".to_string(),
                 "http://127.0.0.1:5173".to_string(),
             ],
+            web_dir: None,
         }
     }
 }
@@ -90,6 +95,13 @@ impl Config {
         }
         if let Some(v) = env::<i64>("ECHOTEAM_TOKEN_TTL_SECS") {
             self.token_ttl_secs = v;
+        }
+        if let Ok(v) = std::env::var("ECHOTEAM_WEB_DIR") {
+            self.web_dir = if v.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(v))
+            };
         }
     }
 

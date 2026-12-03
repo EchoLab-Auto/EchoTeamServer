@@ -76,11 +76,21 @@ docs/                     架构与协议
 | `ECHOTEAM_ADMIN_USER` / `ECHOTEAM_ADMIN_PASSWORD` | `admin` / `admin123` | 首次启动的初始管理员 |
 | `ECHOTEAM_DEMO_AGENT` | `true` | 是否创建示例 Agent `echo` |
 | `ECHOTEAM_TOKEN_TTL_SECS` | `604800` | 登录令牌有效期 |
+| `ECHOTEAM_WEB_DIR` | `web/dist` | 前端构建产物目录（存在 `index.html` 时同源托管） |
 | `ECHOTEAM_LOG` | `echoteam_server=info` | 日志过滤 |
 
 > `data/` 与 `echoteam.config.json` 含密钥，已在 `.gitignore` 中排除。
 
 前端通过 `ECHOTEAM_BACKEND` 指定 vite 代理目标（默认 `http://127.0.0.1:8787`）。
+
+### 生产部署（同源单进程）
+
+```bash
+cd ../EchoTeamClient && npm run build          # 产物在 EchoTeamClient/dist
+cd ../EchoTeamServer
+ECHOTEAM_WEB_DIR=../EchoTeamClient/dist cargo run --release -p echoteam-server
+# 打开 http://127.0.0.1:8787/ 即是完整应用，/api 与 /ws 同源，无跨域
+```
 
 ## 测试
 
