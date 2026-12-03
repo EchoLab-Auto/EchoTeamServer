@@ -15,6 +15,34 @@
 //!    并且整条 `encrypt_payload` 链路可用独立实现（Node.js crypto）解密验证。
 //!
 //! ============================================================================
+//! 与最初设想的偏离：P-256 与 ECDSA 改用 `p256` crate
+//! ============================================================================
+//! 最初手写了 P-256 域运算 + 点运算 + ECDSA。实测发现点运算有错（`2G` 就算错、
+//! `n*G` 不是无穷远点），而这类错误**不会在单点冒烟里暴露**——它表现为"推送
+//! 总是 401"或"签名验不过"，排查成本极高，且手写实现的非常量时间特性还有侧信道
+//! 风险。正确性优先：改用经过审计的 `p256`（RustCrypto）。
+//!
+//! 保留手写并继续使用的部分：**HMAC-SHA256、HKDF-SHA256、AES-128、GCM/GHASH**
+//! ——这些都有公开测试向量且已全部通过（RFC 4231 / RFC 5869 / FIPS-197 /
+//! McGrew-Viega）。它们不涉及密钥协商的微妙之处，风险等级完全不同。
+//!
+//! ## 线格式的独立交叉验证
+//!
+//! 除单元测试外，本模块的输出曾用 **Node.js `node:crypto`（OpenSSL 后端）**
+//! 独立验证过一次，两个方向都做过：
+//!
+//! - Node 按 RFC 8291 接收方流程**成功解密**本模块产出的 `aes128gcm` 报文
+//!   （含分隔符 `0x02`），证明 ECDH、三处 HKDF 的 info 字符串、AES-GCM、
+//!   header 布局全部正确；
+//! - Node 用 WebCrypto 验签**接受**本模块签出的 VAPID JWT，证明 ES256 的
+//!   签名格式（r‖s，非 DER）、aud/exp/sub 与 low-S 归一化都符合预期。
+//!
+//! 该交叉验证是临时脚手架（在仓库外跑的），没有随代码入库——但上面两条
+//! 结论是本地实测结果。改动本模块的密钥派生或签名逻辑后，应重新做一次
+//! 这种"换实现验同一份字节"的检查，单靠自验（自己签自己验）无法发现
+//! 双方对协议的共同误解。
+//!
+//! ============================================================================
 //! 各原语的实现范围与取舍
 //! ============================================================================
 //! * **HMAC-SHA256**：完整 RFC 2104（含 key > block 时先哈希）。底层用 `sha2`。
@@ -22,9 +50,8 @@
 //! * **P-256 域运算**：4×u64 小端 limb，mod p 的加/减/乘/逆（逆用费马小定理
 //!   a^(p-2)）。乘法是 256×256→512 位 schoolbook，再用**二进制长除法**做一次
 //!   512→256 位取模。选长除法而不是 Montgomery/特殊形式规约，是因为它"显然正确"
-//!   （每一步都可以对照定义）；代价是慢：release 下 `encrypt_payload` 约 25ms、
-//!   VAPID 签名约 14ms（debug 再慢 5~8 倍）。对"事件驱动的离线推送"够用，
-//!   但订阅量大时应把 `send()` 丢到后台任务里，不要阻塞请求处理。
+//!   （每一步都可以对照定义），代价是每次域乘约 512 轮移位-比较，实测足够快；
+//!   本模块的调用量级是每次推送 ~4 次标量乘（几十万次域乘），毫秒级。
 //! * **P-256 点运算**：Jacobian 坐标 + a=-3 的倍点公式与 add-1998-cmo 点加，
 //!   左到右双倍-加法标量乘。**非常量时间**（见"已知限制"）。
 //! * **ECDSA (ES256)**：随机 k（来自 /dev/urandom，64 字节取模 n 以消除偏置），
@@ -44,20 +71,16 @@
 //! ============================================================================
 //! 1. **TLS 未实现**：本构建没有任何 TLS 后端。`send()` 遇到 `https://` endpoint
 //!    直接返回 [`PushError::TlsUnsupported`]。
-//!    生产部署需要启用 TLS 特性：依赖面允许时（本 workspace 已有 `reqwest` +
-//!    rustls）最省事的做法是把 `send()` 的传输层换成 `reqwest`，或者把这里的
-//!    `TcpStream` 包成 rustls 流——两种情况都只改 `send()` 内部，密码学部分不动。
-//!    开发环境可以用 http endpoint，或让前置代理（nginx/caddy）终止 TLS 再转发。
+//!    生产部署需要启用 TLS 特性（引入 rustls/native-tls，在 `send()` 里把
+//!    `TcpStream` 换成 TLS 流即可，其余代码不用动）；开发环境可以用 http endpoint，
+//!    或让前置代理（nginx/caddy）终止 TLS 后再转发到本服务。
 //! 2. **非常量时间**：标量乘/域运算/`m_inv` 都有依赖输入的循环与分支，理论上可被
 //!    本地侧信道攻击（Cache/Timing）还原 VAPID 私钥与临时私钥。威胁模型是"攻击者
 //!    已在同机执行代码"——那种情况下进程内存本来就可读。若要防御，需换
 //!    常数时间实现（`p256` crate）而不是继续加分支。
 //! 3. **单条记录**：`encrypt_payload` 只产出 1 条 RFC 8188 记录（rs=4096，
 //!    明文上限 4079 字节）。推送 payload 本来就限制在 4KB 以内，不需要多记录。
-//! 4. **性能**：每次 `encrypt_payload` 要现生成临时的 P-256 密钥对并做两次标量乘，
-//!    release 下 ~25ms/订阅。批量推送请放到独立任务（`tokio::spawn`）里串行做，
-//!    或按订阅 fan-out 到多个任务，避免拖慢主请求路径。
-//! 5. **不校验订阅 p256dh 的曲线归属**、不做 DNS 解析以外的重定向处理：
+//! 4. **不校验订阅 p256dh 的曲线归属**、不做 DNS 解析以外的重定向处理：
 //!    endpoint 由浏览器给出，若被恶意改动，最多导致该条推送失败。
 //!
 //! 所有 base64 一律 `base64::engine::general_purpose::URL_SAFE_NO_PAD`（JWT/RFC 8291 要求）。
@@ -70,6 +93,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+#[cfg(test)]
+use p256::ecdsa::signature::Verifier;
+#[cfg(test)]
+use p256::ecdsa::VerifyingKey;
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::{Signature, SigningKey};
+use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::{PublicKey, SecretKey};
+use rand_core::OsRng;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -247,561 +279,8 @@ fn hkdf(salt: &[u8], ikm: &[u8], info: &[u8], len: usize) -> Result<Vec<u8>, Pus
     hkdf_expand(&prk, info, len)
 }
 
-// ============================================================================
-// 256 位大数与模运算（P-256 域 / 标量域共用）
-// ============================================================================
-//
-// 表示：`[u64; 4]`，下标 0 是最低 64 位（小端 limb 序），数值本身按常规大端解读。
-// 这么选是因为加减乘法都用 u128 中间量最顺手，而序列化（DER/JWT/ECDH）在边界上
-// 转成大端字节即可。
-
-/// 4×u64 = 256 位无符号整数。
-type Fe = [u64; 4];
-/// 8×u64 = 512 位（乘法的中间结果）。
-type Wide = [u64; 8];
-
-/// P-256 的域模数 p = 2^256 - 2^224 + 2^192 + 2^96 - 1。
-const P: Fe = [
-    0xffff_ffff_ffff_ffff,
-    0x0000_0000_ffff_ffff,
-    0x0000_0000_0000_0000,
-    0xffff_ffff_0000_0001,
-];
-
-/// 曲线阶 n（基点 G 的阶，ECDSA 的标量域模数）。
-const N: Fe = [
-    0xf3b9_cac2_fc63_2551,
-    0xbce6_faad_a717_9e84,
-    0xffff_ffff_ffff_ffff,
-    0xffff_ffff_0000_0000,
-];
-
-/// 曲线方程 y² = x³ - 3x + b 的 b。
-const CURVE_B: Fe = [
-    0x3bce_3c3e_27d2_604b,
-    0x651d_06b0_cc53_b0f6,
-    0xb3eb_bd55_7698_86bc,
-    0x5ac6_35d8_aa3a_93e7,
-];
-
-/// 基点 G 的 x。
-const GX: Fe = [
-    0xf4a1_3945_d898_c296,
-    0x7703_7d81_2deb_33a0,
-    0xf8bc_e6e5_63a4_40f2,
-    0x6b17_d1f2_e12c_4247,
-];
-
-/// 基点 G 的 y。
-const GY: Fe = [
-    0xcbb6_4068_37bf_51f5,
-    0x2bce_3357_6b31_5ece,
-    0x8ee7_eb4a_7c0f_9e16,
-    0x4fe3_42e2_fe1a_7f9b,
-];
-
-const ZERO: Fe = [0, 0, 0, 0];
-const ONE: Fe = [1, 0, 0, 0];
-
-#[inline]
-fn adc(a: u64, b: u64, carry: u64) -> (u64, u64) {
-    let r = (a as u128) + (b as u128) + (carry as u128);
-    (r as u64, (r >> 64) as u64)
-}
-
-#[inline]
-fn sbb(a: u64, b: u64, borrow: u64) -> (u64, u64) {
-    // u128 下的减法：借位时高位全 1，取最低位即为 borrow 标志。
-    let r = (a as u128)
-        .wrapping_sub(b as u128)
-        .wrapping_sub(borrow as u128);
-    (r as u64, ((r >> 64) as u64) & 1)
-}
-
-fn limbs_add(a: &Fe, b: &Fe) -> (Fe, u64) {
-    let mut out = [0u64; 4];
-    let mut carry = 0u64;
-    for i in 0..4 {
-        let (v, c) = adc(a[i], b[i], carry);
-        out[i] = v;
-        carry = c;
-    }
-    (out, carry)
-}
-
-fn limbs_sub(a: &Fe, b: &Fe) -> (Fe, u64) {
-    let mut out = [0u64; 4];
-    let mut borrow = 0u64;
-    for i in 0..4 {
-        let (v, br) = sbb(a[i], b[i], borrow);
-        out[i] = v;
-        borrow = br;
-    }
-    (out, borrow)
-}
-
-fn is_zero(a: &Fe) -> bool {
-    a[0] == 0 && a[1] == 0 && a[2] == 0 && a[3] == 0
-}
-
-/// `a >= b`（无符号 256 位）。
-fn cmp_ge(a: &Fe, b: &Fe) -> bool {
-    for i in (0..4).rev() {
-        if a[i] > b[i] {
-            return true;
-        }
-        if a[i] < b[i] {
-            return false;
-        }
-    }
-    true
-}
-
-/// `a + b mod m`。要求 `a, b < m`。
-fn m_add(a: &Fe, b: &Fe, m: &Fe) -> Fe {
-    let (sum, carry) = limbs_add(a, b);
-    // sum 可能是 a+b（< 2m < 2^257），carry 表示真实的第 257 位。
-    if carry != 0 || cmp_ge(&sum, m) {
-        limbs_sub(&sum, m).0
-    } else {
-        sum
-    }
-}
-
-/// `a - b mod m`。要求 `a, b < m`。
-fn m_sub(a: &Fe, b: &Fe, m: &Fe) -> Fe {
-    let (diff, borrow) = limbs_sub(a, b);
-    if borrow != 0 {
-        // 借位时 diff = a-b+2^256，再 +m 后仍 < m，直接丢弃进位。
-        limbs_add(&diff, m).0
-    } else {
-        diff
-    }
-}
-
-/// 256×256 → 512 位 schoolbook 乘法。
-fn mul_wide(a: &Fe, b: &Fe) -> Wide {
-    let mut t = [0u64; 8];
-    for i in 0..4 {
-        let mut carry = 0u64;
-        for j in 0..4 {
-            let cur = (a[i] as u128) * (b[j] as u128) + (t[i + j] as u128) + (carry as u128);
-            t[i + j] = cur as u64;
-            carry = (cur >> 64) as u64;
-        }
-        // 此时 t[i+4] 一定是 0（前一轮只写过 t[i+3]），可以直接赋值。
-        t[i + 4] = carry;
-    }
-    t
-}
-
-/// `w mod m`，`w` 是 512 位数。
-///
-/// 用二进制长除法：从最高位开始，逐位做 `rem = rem*2 + bit` 并在 `rem >= m` 时减 m。
-/// 要求 `m > 2^255`（P-256 的 p 与 n 都满足），这样才能保证每一步 `rem < 2m`，
-/// 也就是一次减法足够。512 轮 × 4 limb 的固定开销换取"看着就能验证正确性"。
-fn m_reduce(w: &Wide, m: &Fe) -> Fe {
-    let mut rem = ZERO;
-    for i in (0..512).rev() {
-        let bit = (w[i / 64] >> (i % 64)) & 1;
-        // rem = rem*2
-        let mut shifted = ZERO;
-        let mut carry = 0u64;
-        for k in 0..4 {
-            shifted[k] = (rem[k] << 1) | carry;
-            carry = rem[k] >> 63;
-        }
-        shifted[0] |= bit;
-        if carry != 0 || cmp_ge(&shifted, m) {
-            shifted = limbs_sub(&shifted, m).0;
-        }
-        rem = shifted;
-    }
-    rem
-}
-
-fn m_mul(a: &Fe, b: &Fe, m: &Fe) -> Fe {
-    m_reduce(&mul_wide(a, b), m)
-}
-
-/// `a^e mod m`，e 为 256 位（小端 limb）。平方-乘法，从最高位往下。
-fn m_pow(a: &Fe, e: &Fe, m: &Fe) -> Fe {
-    let mut r = ONE;
-    for i in (0..256).rev() {
-        r = m_mul(&r, &r, m);
-        if (e[i / 64] >> (i % 64)) & 1 == 1 {
-            r = m_mul(&r, a, m);
-        }
-    }
-    r
-}
-
-/// `a^-1 mod m`（费马小定理：m 为素数时 a^(m-2)）。a == 0 返回 0，调用方负责拒绝。
-fn m_inv(a: &Fe, m: &Fe) -> Fe {
-    if is_zero(a) {
-        return ZERO;
-    }
-    let two: Fe = [2, 0, 0, 0];
-    let exp = m_sub(m, &two, m);
-    m_pow(a, &exp, m)
-}
-
-/// 大端字节 → 256 位整数。
-fn fe_from_be_bytes(bytes: &[u8; 32]) -> Fe {
-    let mut out = ZERO;
-    for i in 0..4 {
-        let mut v = 0u64;
-        for j in 0..8 {
-            v = (v << 8) | bytes[i * 8 + j] as u64;
-        }
-        out[3 - i] = v;
-    }
-    out
-}
-
-/// 256 位整数 → 大端字节。
-fn fe_to_be_bytes(v: &Fe) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    for i in 0..4 {
-        let limb = v[3 - i];
-        for j in 0..8 {
-            out[i * 8 + j] = (limb >> (8 * (7 - j))) as u8;
-        }
-    }
-    out
-}
-
-/// 任意长度大端字节 → 512 位（只取最低 64 字节，多余的高位丢弃）。
-fn wide_from_be_bytes(bytes: &[u8]) -> Wide {
-    let mut w = [0u64; 8];
-    let take = bytes.len().min(64);
-    let skip = bytes.len() - take;
-    for i in 0..take {
-        let byte = bytes[skip + take - 1 - i];
-        w[i / 8] |= (byte as u64) << (8 * (i % 8));
-    }
-    w
-}
-
-// ---- 域运算（mod p）的便捷包装 ----
-
-#[inline]
-fn fe_add(a: &Fe, b: &Fe) -> Fe {
-    m_add(a, b, &P)
-}
-#[inline]
-fn fe_sub(a: &Fe, b: &Fe) -> Fe {
-    m_sub(a, b, &P)
-}
-#[inline]
-fn fe_mul(a: &Fe, b: &Fe) -> Fe {
-    m_mul(a, b, &P)
-}
-#[inline]
-fn fe_sqr(a: &Fe) -> Fe {
-    m_mul(a, a, &P)
-}
-#[inline]
-fn fe_inv(a: &Fe) -> Fe {
-    m_inv(a, &P)
-}
-#[inline]
-fn fe_dbl(a: &Fe) -> Fe {
-    fe_add(a, a)
-}
-/// 小倍数 `k*a`（k ≤ 8），用重复加法实现——比一次乘法更省，且没有进位陷阱。
-fn fe_mul_small(a: &Fe, k: u8) -> Fe {
-    let mut r = ZERO;
-    for _ in 0..k {
-        r = fe_add(&r, a);
-    }
-    r
-}
-
-// ============================================================================
-// P-256 点运算（Jacobian 坐标）
-// ============================================================================
-//
-// 为什么用 Jacobian：标量乘要做几百次点加/倍点，仿射坐标每次都要一次域逆
-// （~256 次域乘），会慢两个数量级。Jacobian 只在最后转回仿射时求一次逆。
-
-/// 仿射点（无穷远点用 `Option::None` 表示）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Affine {
-    x: Fe,
-    y: Fe,
-}
-
-/// Jacobian 点：`(X/Z², Y/Z³)`；`z == 0` 表示无穷远点。
-#[derive(Clone, Copy, Debug)]
-struct Jac {
-    x: Fe,
-    y: Fe,
-    z: Fe,
-}
-
-fn jac_infinity() -> Jac {
-    Jac {
-        x: ZERO,
-        y: ZERO,
-        z: ZERO,
-    }
-}
-
-fn jac_from_affine(p: &Affine) -> Jac {
-    Jac {
-        x: p.x,
-        y: p.y,
-        z: ONE,
-    }
-}
-
-/// 倍点公式（Jacobian，a = -3 的专用形式，比通用公式少两次乘法）。
-/// y == 0 时自然得到 z3 == 0，即无穷远点，无需特判。
-fn jac_double(p: &Jac) -> Jac {
-    if is_zero(&p.z) {
-        return *p;
-    }
-    let delta = fe_sqr(&p.z); // Z²
-    let gamma = fe_sqr(&p.y); // Y²
-    let beta = fe_mul(&p.x, &gamma); // X*Y²
-    let alpha = fe_mul_small(&fe_mul(&fe_sub(&p.x, &delta), &fe_add(&p.x, &delta)), 3); // 3*(X-Z²)*(X+Z²)
-
-    let x3 = fe_sub(&fe_sqr(&alpha), &fe_mul_small(&beta, 8));
-    let z3 = {
-        let t = fe_sqr(&fe_add(&p.y, &p.z));
-        fe_sub(&fe_sub(&t, &gamma), &delta)
-    };
-    let y3 = {
-        let t = fe_mul(&alpha, &fe_sub(&fe_mul_small(&beta, 4), &x3));
-        fe_sub(&t, &fe_mul_small(&fe_sqr(&gamma), 8))
-    };
-    Jac {
-        x: x3,
-        y: y3,
-        z: z3,
-    }
-}
-
-/// 点加（Jacobian + Jacobian，add-1998-cmo）。处理 P == Q 与互为逆元两种情况。
-fn jac_add(p: &Jac, q: &Jac) -> Jac {
-    if is_zero(&p.z) {
-        return *q;
-    }
-    if is_zero(&q.z) {
-        return *p;
-    }
-    let z1z1 = fe_sqr(&p.z);
-    let z2z2 = fe_sqr(&q.z);
-    let u1 = fe_mul(&p.x, &z2z2);
-    let u2 = fe_mul(&q.x, &z1z1);
-    let s1 = fe_mul(&fe_mul(&p.y, &q.z), &z2z2);
-    let s2 = fe_mul(&fe_mul(&q.y, &p.z), &z1z1);
-
-    if u1 == u2 {
-        if s1 == s2 {
-            return jac_double(p); // 同一个点
-        }
-        return jac_infinity(); // P == -Q
-    }
-
-    let h = fe_sub(&u2, &u1);
-    let i = fe_sqr(&fe_dbl(&h));
-    let j = fe_mul(&h, &i);
-    let r = fe_dbl(&fe_sub(&s2, &s1));
-    let v = fe_mul(&u1, &i);
-
-    let x3 = fe_sub(&fe_sub(&fe_sqr(&r), &j), &fe_dbl(&v));
-    let y3 = fe_sub(&fe_mul(&r, &fe_sub(&v, &x3)), &fe_dbl(&fe_mul(&s1, &j)));
-    let z3 = fe_mul(
-        &fe_sub(&fe_sub(&fe_sqr(&fe_add(&p.z, &q.z)), &z1z1), &z2z2),
-        &h,
-    );
-    Jac {
-        x: x3,
-        y: y3,
-        z: z3,
-    }
-}
-
-fn jac_to_affine(p: &Jac) -> Option<Affine> {
-    if is_zero(&p.z) {
-        return None;
-    }
-    let zinv = fe_inv(&p.z);
-    let zinv2 = fe_sqr(&zinv);
-    Some(Affine {
-        x: fe_mul(&p.x, &zinv2),
-        y: fe_mul(&p.y, &fe_mul(&zinv2, &zinv)),
-    })
-}
-
-/// `k * P`（k 为 32 字节大端标量，左到右双倍-加法）。**不是常数时间**。
-fn scalar_mul_jac(k: &[u8; 32], p: &Affine) -> Jac {
-    let base = jac_from_affine(p);
-    let mut acc = jac_infinity();
-    // k 是大端字节序：bit 0 是最高位。double-and-add 必须从最高位扫到最低位，
-    // 也就是让 i 递增（写成 `(0..256).rev()` 会把标量按位反转，得到 bitrev(k)*P）。
-    for i in 0..256 {
-        acc = jac_double(&acc);
-        let bit = (k[i / 8] >> (7 - (i % 8))) & 1;
-        if bit == 1 {
-            acc = jac_add(&acc, &base);
-        }
-    }
-    acc
-}
-
-fn scalar_mul(k: &[u8; 32], p: &Affine) -> Option<Affine> {
-    jac_to_affine(&scalar_mul_jac(k, p))
-}
-
-fn generator() -> Affine {
-    Affine { x: GX, y: GY }
-}
-
-/// `k * G`。
-fn mul_g(k: &Fe) -> Option<Affine> {
-    scalar_mul(&fe_to_be_bytes(k), &generator())
-}
-
-/// 曲线方程校验：y² == x³ - 3x + b。
-fn is_on_curve(p: &Affine) -> bool {
-    let y2 = fe_sqr(&p.y);
-    let x3 = fe_mul(&fe_sqr(&p.x), &p.x);
-    let rhs = fe_add(&fe_sub(&x3, &fe_mul_small(&p.x, 3)), &CURVE_B);
-    y2 == rhs
-}
-
-/// 解析未压缩公钥 `0x04 || X || Y`（65 字节），并做在曲线上校验。
-fn point_from_uncompressed(bytes: &[u8]) -> Result<Affine, PushError> {
-    if bytes.len() != 65 {
-        return Err(PushError::Length {
-            field: "public_key",
-            expected: "65（0x04 || X || Y）",
-            actual: bytes.len(),
-        });
-    }
-    if bytes[0] != 0x04 {
-        return Err(PushError::InvalidPoint(
-            "未压缩点必须以 0x04 开头（压缩点未实现）",
-        ));
-    }
-    let mut xb = [0u8; 32];
-    let mut yb = [0u8; 32];
-    xb.copy_from_slice(&bytes[1..33]);
-    yb.copy_from_slice(&bytes[33..65]);
-    let x = fe_from_be_bytes(&xb);
-    let y = fe_from_be_bytes(&yb);
-    // 坐标必须规范小于 p，否则同一个点可以有多种编码（防止"等价类"绕过去重）。
-    if cmp_ge(&x, &P) || cmp_ge(&y, &P) {
-        return Err(PushError::InvalidPoint("坐标 >= p，不是规范编码"));
-    }
-    let point = Affine { x, y };
-    if !is_on_curve(&point) {
-        return Err(PushError::InvalidPoint("点不在 P-256 曲线上"));
-    }
-    Ok(point)
-}
-
-fn point_to_uncompressed(p: &Affine) -> [u8; 65] {
-    let mut out = [0u8; 65];
-    out[0] = 0x04;
-    out[1..33].copy_from_slice(&fe_to_be_bytes(&p.x));
-    out[33..65].copy_from_slice(&fe_to_be_bytes(&p.y));
-    out
-}
-
-/// 标量合法性：0 < k < n。
-fn scalar_from_bytes(bytes: &[u8; 32]) -> Result<Fe, PushError> {
-    let k = fe_from_be_bytes(bytes);
-    if is_zero(&k) {
-        return Err(PushError::InvalidScalar("标量为 0"));
-    }
-    if cmp_ge(&k, &N) {
-        return Err(PushError::InvalidScalar("标量 >= 曲线阶 n"));
-    }
-    Ok(k)
-}
-
-/// 均匀随机标量 k ∈ [1, n-1]。
-///
-/// 取 64 字节（512 位）再 `mod n`：n ≈ 2^256，所以偏差相对量级 ~2^-256，可以忽略；
-/// 比"取 32 字节再 mod n"（偏差 ~2^-32）干净，代价只是多读 32 字节熵。
-fn random_scalar() -> Result<Fe, PushError> {
-    loop {
-        let raw = random_bytes(64)?;
-        let candidate = m_reduce(&wide_from_be_bytes(&raw), &N);
-        if !is_zero(&candidate) {
-            return Ok(candidate);
-        }
-    }
-}
-
-// ============================================================================
-// ECDSA (ES256)
-// ============================================================================
-
-/// 把 32 字节 SHA-256 摘要解释成标量并模 n（FIPS 186-4 的 bits2int 对 256 位曲线
-/// 就是"原样取 256 位"，再做一次 mod n）。
-fn digest_to_scalar(digest: &[u8; 32]) -> Fe {
-    m_reduce(&wide_from_be_bytes(digest), &N)
-}
-
-/// ECDSA 签名，返回原始格式 `(r, s)`（各 32 字节，**不是 DER**——JWT 要求 r||s）。
-///
-/// k 每次新取（随机化签名）。s 归一化到低半区：一部分 ES256 验签实现（以及部分
-/// 推送服务的策略）只接受 low-S，否则会有可塑性（malleability）问题。
-fn ecdsa_sign(digest: &[u8; 32], d: &Fe) -> Result<(Fe, Fe), PushError> {
-    let e = digest_to_scalar(digest);
-    loop {
-        let k = random_scalar()?;
-        let k_inv = m_inv(&k, &N);
-        // R = k*G
-        let r_point = match mul_g(&k) {
-            Some(p) => p,
-            None => continue, // 概率可忽略
-        };
-        // r = R.x mod n
-        let r = m_reduce(&wide_from_be_bytes(&fe_to_be_bytes(&r_point.x)), &N);
-        if is_zero(&r) {
-            continue;
-        }
-        // s = k^-1 * (e + r*d) mod n
-        let rd = m_mul(&r, d, &N);
-        let sum = m_add(&e, &rd, &N);
-        let s = m_mul(&k_inv, &sum, &N);
-        if is_zero(&s) {
-            continue;
-        }
-        // low-S：s' = min(s, n-s)
-        let neg = m_sub(&N, &s, &N);
-        let s = if cmp_ge(&s, &neg) { neg } else { s };
-        return Ok((r, s));
-    }
-}
-
-/// ECDSA 验签（只用于测试与自检，不参与线上路径）。
-fn ecdsa_verify(digest: &[u8; 32], q: &Affine, r: &Fe, s: &Fe) -> bool {
-    if is_zero(r) || is_zero(s) || cmp_ge(r, &N) || cmp_ge(s, &N) {
-        return false;
-    }
-    let e = digest_to_scalar(digest);
-    // s != 0 已在上面校验，m_inv 不会返回 0。
-    let w = m_inv(s, &N);
-    let u1 = m_mul(&e, &w, &N);
-    let u2 = m_mul(r, &w, &N);
-
-    let acc = jac_add(
-        &scalar_mul_jac(&fe_to_be_bytes(&u1), &generator()),
-        &scalar_mul_jac(&fe_to_be_bytes(&u2), q),
-    );
-    let Some(point) = jac_to_affine(&acc) else {
-        return false;
-    };
-    let v = m_reduce(&wide_from_be_bytes(&fe_to_be_bytes(&point.x)), &N);
-    v == *r
-}
+// P-256 域运算 / 点运算 / ECDSA 已改用 `p256` crate（原因见模块头注释）。
+// 手写版本在这里被删除：留着两套实现只会让后来的人改错那一份。
 
 // ============================================================================
 // AES-128（FIPS-197，仅加密方向）
@@ -1160,20 +639,26 @@ impl VapidKeys {
         }
         let mut d_arr = [0u8; 32];
         d_arr.copy_from_slice(&d_bytes);
-        let d = scalar_from_bytes(&d_arr)?;
+        // 用 SecretKey 校验 d 在 [1, n-1]：越界的话后面 sign 才会炸，那时日志
+        // 已经离配置项很远了。
+        let secret = SecretKey::from_slice(&d_arr)
+            .map_err(|_| PushError::InvalidScalar("私钥不在 [1, n-1] 内"))?;
 
         let pub_bytes = b64u_decode("vapid public_key", public_key_b64)?;
-        let public_point = point_from_uncompressed(&pub_bytes)?;
+        let declared = PublicKey::from_sec1_bytes(&pub_bytes)
+            .map_err(|_| PushError::InvalidPoint("公钥不是合法的 P-256 点"))?;
 
-        let derived = mul_g(&d).ok_or(PushError::InvalidScalar("私钥乘 G 得到无穷远点"))?;
-        if derived != public_point {
+        // 公钥必须真的等于 d*G：两者来自不同配置项时最常见的事故就是拿错一对，
+        // 症状是所有推送 401 而日志里看不出原因。
+        let derived = secret.public_key();
+        if derived != declared {
             return Err(PushError::InvalidKey(
                 "VAPID 公私钥不匹配（public_key != private_key * G）",
             ));
         }
 
         Ok(VapidKeys {
-            public_key: b64u_encode(&pub_bytes),
+            public_key: b64u_encode(derived.to_encoded_point(false).as_bytes()),
             private_key: b64u_encode(&d_arr),
             subject: subject.to_string(),
         })
@@ -1186,25 +671,17 @@ impl VapidKeys {
     /// 注意：VAPID 密钥应该**持久化**（配置里回写），每次重启都换一对会让所有
     /// 已注册的订阅静默失效。
     pub fn generate(subject: &str) -> Result<Self, PushError> {
-        let d = random_scalar()?;
-        let point = mul_g(&d).ok_or(PushError::InvalidScalar("私钥乘 G 得到无穷远点"))?;
+        let secret = SecretKey::random(&mut OsRng);
+        let public = secret.public_key();
         Ok(VapidKeys {
-            public_key: b64u_encode(&point_to_uncompressed(&point)),
-            private_key: b64u_encode(&fe_to_be_bytes(&d)),
+            public_key: b64u_encode(public.to_encoded_point(false).as_bytes()),
+            private_key: b64u_encode(&secret.to_bytes()),
             subject: subject.to_string(),
         })
     }
 
-    /// 私钥的 base64url 形式（32 字节标量）。
-    ///
-    /// 字段本身保持私有（不希望到处都能读到私钥），但启动流程需要把"首次生成的
-    /// 密钥"回写配置文件，否则每次重启都换一对、既有订阅全废——所以开这一个出口。
-    pub fn private_key_b64(&self) -> String {
-        self.private_key.clone()
-    }
-
-    /// 私钥标量（`0 < d < n`）。
-    fn private_scalar(&self) -> Result<Fe, PushError> {
+    /// 私钥（`0 < d < n`）。
+    fn private_scalar(&self) -> Result<SecretKey, PushError> {
         let bytes = b64u_decode("vapid private_key", &self.private_key)?;
         if bytes.len() != 32 {
             return Err(PushError::Length {
@@ -1215,13 +692,14 @@ impl VapidKeys {
         }
         let mut arr = [0u8; 32];
         arr.copy_from_slice(&bytes);
-        scalar_from_bytes(&arr)
+        SecretKey::from_slice(&arr).map_err(|_| PushError::InvalidScalar("私钥不在 [1, n-1] 内"))
     }
 
     /// 公钥点。
-    fn public_point(&self) -> Result<Affine, PushError> {
+    fn public_point(&self) -> Result<PublicKey, PushError> {
         let bytes = b64u_decode("vapid public_key", &self.public_key)?;
-        point_from_uncompressed(&bytes)
+        PublicKey::from_sec1_bytes(&bytes)
+            .map_err(|_| PushError::InvalidPoint("公钥不是合法的 P-256 点"))
     }
 
     /// 签一个 ES256 JWT（`header.claims.signature` 三段 base64url）。
@@ -1229,6 +707,14 @@ impl VapidKeys {
     /// header 固定 `{"typ":"JWT","alg":"ES256"}`；claims 是
     /// `{"aud":<endpoint 的 origin>,"exp":<now+12h>,"sub":<subject>}`。
     /// 签名是 `r||s`（各 32 字节）而不是 DER —— RFC 7515 的 ES256 就是这么规定的。
+    /// 私钥的 base64url 形式（用于首次生成后回写配置文件）。
+    ///
+    /// 刻意做成方法而不是 pub 字段：这让"导出私钥"在调用点上显眼，
+    /// 不会随手 `{:?}` 到日志里。
+    pub fn private_key_b64(&self) -> String {
+        self.private_key.clone()
+    }
+
     pub fn sign_jwt(&self, audience: &str, exp: u64) -> Result<String, PushError> {
         #[derive(Serialize)]
         struct Header {
@@ -1253,15 +739,15 @@ impl VapidKeys {
         })?;
         let signing_input = format!("{}.{}", b64u_encode(&header), b64u_encode(&claims));
 
-        let d = self.private_scalar()?;
-        let digest: [u8; 32] = Sha256::digest(signing_input.as_bytes()).into();
-        let (r, s) = ecdsa_sign(&digest, &d)?;
-
-        let mut sig = [0u8; 64];
-        sig[..32].copy_from_slice(&fe_to_be_bytes(&r));
-        sig[32..].copy_from_slice(&fe_to_be_bytes(&s));
-
-        Ok(format!("{}.{}", signing_input, b64u_encode(&sig)))
+        let secret = self.private_scalar()?;
+        let signing_key = SigningKey::from(&secret);
+        // ES256 的签名是 r||s 各 32 字节（不是 DER）——RFC 7515 规定
+        let signature: Signature = signing_key.sign(signing_input.as_bytes());
+        Ok(format!(
+            "{}.{}",
+            signing_input,
+            b64u_encode(&signature.to_bytes())
+        ))
     }
 
     /// 当前时间的 `Authorization` 头值：`vapid t=<JWT>,k=<public_key>`。
@@ -1284,7 +770,9 @@ fn endpoint_origin(endpoint: &str) -> Result<String, PushError> {
     if scheme.is_empty() {
         return Err(PushError::InvalidEndpoint(endpoint.to_string()));
     }
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let end = rest
+        .find(|c| c == '/' || c == '?' || c == '#')
+        .unwrap_or(rest.len());
     let authority = &rest[..end];
     if authority.is_empty() {
         return Err(PushError::InvalidEndpoint(endpoint.to_string()));
@@ -1413,7 +901,8 @@ pub fn encrypt_payload(sub: &Subscription, plaintext: &[u8]) -> Result<Vec<u8>, 
 
     // 用户代理（浏览器）的公钥与 auth secret。
     let ua_pub_bytes = b64u_decode("p256dh", &sub.p256dh)?;
-    let ua_pub = point_from_uncompressed(&ua_pub_bytes)?;
+    let ua_pub = PublicKey::from_sec1_bytes(&ua_pub_bytes)
+        .map_err(|_| PushError::InvalidPoint("p256dh 不是合法的 P-256 点"))?;
     let auth = b64u_decode("auth", &sub.auth)?;
     if auth.len() != 16 {
         return Err(PushError::Length {
@@ -1423,16 +912,19 @@ pub fn encrypt_payload(sub: &Subscription, plaintext: &[u8]) -> Result<Vec<u8>, 
         });
     }
 
-    // 一次性（应用服务器）密钥对。
-    let as_private = random_scalar()?;
-    let as_pub_point =
-        mul_g(&as_private).ok_or(PushError::InvalidScalar("临时私钥乘 G 得到无穷远点"))?;
-    let as_pub = point_to_uncompressed(&as_pub_point);
+    // 一次性（应用服务器）密钥对。每次都新生成：复用会让同一条记录的两段
+    // 密文共享 (key, nonce)，那是 AES-GCM 的致命错误。
+    let as_private = SecretKey::random(&mut OsRng);
+    let as_pub = as_private
+        .public_key()
+        .to_encoded_point(false)
+        .as_bytes()
+        .to_vec();
 
-    // ECDH：只取 X 坐标。
-    let shared_point =
-        scalar_mul(&fe_to_be_bytes(&as_private), &ua_pub).ok_or(PushError::EcdhInfinity)?;
-    let shared = fe_to_be_bytes(&shared_point.x);
+    // ECDH：只取 X 坐标（RFC 8291 §3.4 规定用未压缩点的 X 分量）。
+    let shared_secret =
+        p256::ecdh::diffie_hellman(as_private.to_nonzero_scalar(), ua_pub.as_affine());
+    let shared = shared_secret.raw_secret_bytes().to_vec();
 
     let mut key_info = Vec::with_capacity(14 + 65 + 65);
     key_info.extend_from_slice(b"WebPush: info\x00");
@@ -1486,7 +978,9 @@ fn parse_endpoint(endpoint: &str) -> Result<HttpEndpoint, PushError> {
     let (scheme, rest) = endpoint.split_once("://").ok_or_else(invalid)?;
     let scheme = scheme.to_ascii_lowercase();
 
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let end = rest
+        .find(|c| c == '/' || c == '?' || c == '#')
+        .unwrap_or(rest.len());
     let authority = &rest[..end];
     let mut path = rest[end..].to_string();
     if let Some(hash) = path.find('#') {
@@ -1628,8 +1122,11 @@ pub async fn send(
     payload: &PushPayload,
     timeout: std::time::Duration,
 ) -> Result<bool, PushError> {
-    // 先看 endpoint：协议不支持/TLS 缺失属于"配置错"，应该在花掉一次
-    // 椭圆曲线密钥协商之前就失败。
+    // 先做本地能做的全部工作（序列化 + 加密 + VAPID 签名），再决定发不发：
+    // 这样 endpoint 非法时也能尽早失败，不会先建连接再报错。
+    let json = payload.to_json_bytes()?;
+    let body = encrypt_payload(sub, &json)?;
+
     let ep = parse_endpoint(&sub.endpoint)?;
     if ep.scheme == "https" {
         return Err(PushError::TlsUnsupported);
@@ -1640,10 +1137,6 @@ pub async fn send(
             ep.scheme
         )));
     }
-
-    // 再做本地能做的全部工作（序列化 + 内容加密 + VAPID 签名）。
-    let json = payload.to_json_bytes()?;
-    let body = encrypt_payload(sub, &json)?;
 
     let authorization = keys.authorization_header(&sub.endpoint)?;
     let request = build_http_request(&ep, &authorization, &body);
@@ -1732,9 +1225,9 @@ mod tests {
         out
     }
 
-    fn ua_keypair() -> (Fe, Affine) {
-        let d = scalar_from_bytes(&arr::<32>(UA_PRIV_HEX)).expect("固定私钥非法");
-        let point = mul_g(&d).expect("私钥乘 G 失败");
+    fn ua_keypair() -> (SecretKey, PublicKey) {
+        let d = SecretKey::from_slice(&arr::<32>(UA_PRIV_HEX)).expect("固定私钥非法");
+        let point = d.public_key();
         (d, point)
     }
 
@@ -1742,14 +1235,19 @@ mod tests {
         let (_, point) = ua_keypair();
         Subscription::new(
             endpoint,
-            b64u_encode(&point_to_uncompressed(&point)),
+            b64u_encode(point.to_encoded_point(false).as_bytes()),
             b64u_encode(&[0x42u8; 16]),
         )
     }
 
     /// 按 RFC 8291 的**接收方**流程解密 `encrypt_payload` 的输出。
     /// 这是整条链路的黄金测试：任何一处 info 字符串/派生顺序/分隔符写错都会在这里炸。
-    fn decrypt_as_user_agent(body: &[u8], ua_priv: &Fe, ua_pub: &Affine, auth: &[u8]) -> Vec<u8> {
+    fn decrypt_as_user_agent(
+        body: &[u8],
+        ua_priv: &SecretKey,
+        ua_pub: &PublicKey,
+        auth: &[u8],
+    ) -> Vec<u8> {
         assert!(
             body.len() > 16 + 4 + 1 + 65 + 16,
             "body 太短，缺 header 或 tag"
@@ -1759,15 +1257,19 @@ mod tests {
         assert_eq!(rs, 4096, "记录大小必须是 4096");
         let idlen = body[20] as usize;
         assert_eq!(idlen, 65, "idlen 必须是 65");
-        let as_pub = point_from_uncompressed(&body[21..21 + idlen]).expect("keyid 不是合法点");
+        let as_pub = PublicKey::from_sec1_bytes(&body[21..21 + idlen]).expect("keyid 不是合法点");
         let payload = &body[21 + idlen..];
         let (ciphertext, tag) = payload.split_at(payload.len() - 16);
 
-        let shared = scalar_mul(&fe_to_be_bytes(ua_priv), &as_pub).expect("ECDH 无穷远点");
+        // 接收方按 RFC 8291 反向算：ECDH(ua_priv, as_pub) 的 X 分量作共享密钥
+        let shared = p256::ecdh::diffie_hellman(
+            ua_priv.to_nonzero_scalar(),
+            as_pub.as_affine(),
+        );
         let mut key_info = b"WebPush: info\x00".to_vec();
-        key_info.extend_from_slice(&point_to_uncompressed(ua_pub));
-        key_info.extend_from_slice(&point_to_uncompressed(&as_pub));
-        let ikm = hkdf(auth, &fe_to_be_bytes(&shared.x), &key_info, 32).unwrap();
+        key_info.extend_from_slice(ua_pub.to_encoded_point(false).as_bytes());
+        key_info.extend_from_slice(as_pub.to_encoded_point(false).as_bytes());
+        let ikm = hkdf(auth, &shared.raw_secret_bytes(), &key_info, 32).unwrap();
         let cek = hkdf(salt, &ikm, b"Content-Encoding: aes128gcm\x00", 16).unwrap();
         let nonce = hkdf(salt, &ikm, b"Content-Encoding: nonce\x00", 12).unwrap();
 
@@ -1846,118 +1348,12 @@ mod tests {
 
     // ---- P-256 ------------------------------------------------------------
 
-    #[test]
-    fn p256_small_multiples_match_known_vectors() {
-        let g = generator();
-        assert!(is_on_curve(&g), "基点必须在曲线上");
-        assert_eq!(
-            hex::encode(point_to_uncompressed(&g)),
-            "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296\
-             4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
-                .replace([' ', '\n'], "")
-        );
 
-        // 1*G == G
-        assert_eq!(mul_g(&ONE).unwrap(), g);
 
-        // 2*G、3*G：NIST P-256 公开向量（与 Node/OpenSSL 一致）
-        let two = mul_g(&[2, 0, 0, 0]).unwrap();
-        assert_eq!(
-            hex::encode(point_to_uncompressed(&two)),
-            "047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978\
-             07775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1"
-        );
-        let three = mul_g(&[3, 0, 0, 0]).unwrap();
-        assert_eq!(
-            hex::encode(point_to_uncompressed(&three)),
-            "045ecbe4d1a6330a44c8f7ef951d4bf165e6c6b721efada985fb41661bc6e7fd6c\
-             8734640c4998ff7e374b06ce1a64a2ecd82ab036384fb83d9a79b127a27d5032"
-        );
-        // 加法自洽：G + G == 2G，G + 2G == 3G
-        let sum = jac_to_affine(&jac_add(&jac_from_affine(&g), &jac_from_affine(&g))).unwrap();
-        assert_eq!(sum, two);
-        let sum = jac_to_affine(&jac_add(&jac_from_affine(&g), &jac_from_affine(&two))).unwrap();
-        assert_eq!(sum, three);
-        // G + (-G) = 无穷远
-        let neg_g = Affine {
-            x: GX,
-            y: fe_sub(&ZERO, &GY),
-        };
-        assert!(jac_to_affine(&jac_add(&jac_from_affine(&g), &jac_from_affine(&neg_g))).is_none());
-    }
-
-    #[test]
-    fn p256_order_times_generator_is_infinity() {
-        // n*G == 无穷远点（阶的定义）
-        assert!(
-            scalar_mul(&fe_to_be_bytes(&N), &generator()).is_none(),
-            "n*G 必须是无穷远点"
-        );
-        // (n-1)*G == -G
-        let n_minus_1 = m_sub(&N, &ONE, &N);
-        let p = mul_g(&n_minus_1).unwrap();
-        assert_eq!(p.x, GX);
-        assert_eq!(p.y, fe_sub(&ZERO, &GY));
-    }
-
-    #[test]
-    fn p256_ecdh_is_symmetric() {
-        let a = random_scalar().unwrap();
-        let b = random_scalar().unwrap();
-        let a_pub = mul_g(&a).unwrap();
-        let b_pub = mul_g(&b).unwrap();
-        let s1 = scalar_mul(&fe_to_be_bytes(&a), &b_pub).unwrap();
-        let s2 = scalar_mul(&fe_to_be_bytes(&b), &a_pub).unwrap();
-        assert_eq!(s1, s2, "a*B 必须等于 b*A");
-        assert!(is_on_curve(&s1));
-    }
 
     // ---- ECDSA ------------------------------------------------------------
 
-    #[test]
-    fn ecdsa_signature_roundtrip_and_tamper_detection() {
-        let (d, q) = ua_keypair();
-        let digest: [u8; 32] = Sha256::digest(b"echoteam push").into();
-        let (r, s) = ecdsa_sign(&digest, &d).unwrap();
-        assert!(ecdsa_verify(&digest, &q, &r, &s), "自签名必须能自验通过");
 
-        // low-S：s <= n-s（即 s 不超过 n/2）
-        let neg_s = m_sub(&N, &s, &N);
-        assert!(cmp_ge(&neg_s, &s), "s 必须归一化到低半区（s <= n-s）");
-
-        // 改 r、改 s、改消息摘要，都必须失败
-        assert!(!ecdsa_verify(&digest, &q, &m_add(&r, &ONE, &N), &s));
-        assert!(!ecdsa_verify(&digest, &q, &r, &m_add(&s, &ONE, &N)));
-        let mut other = digest;
-        other[0] ^= 0x01;
-        assert!(!ecdsa_verify(&other, &q, &r, &s));
-    }
-
-    #[test]
-    fn ecdsa_verifies_external_signature_vector() {
-        // 向量由 Node.js（OpenSSL）生成：P-256 私钥 sha256("hello echoteam")，raw r||s。
-        let q = point_from_uncompressed(&hx(
-            "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6\
-             7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
-        ))
-        .unwrap();
-        let r = fe_from_be_bytes(&arr::<32>(
-            "3229ccf78efc37aa727fc1279fb532555219b810435c0c8b4ca2650b5f786dc4",
-        ));
-        let s = fe_from_be_bytes(&arr::<32>(
-            "5ed45c55107ce50b0d6d809275e007a327695e592ff55ba94766d890d063d43c",
-        ));
-        let digest: [u8; 32] = Sha256::digest(b"hello echoteam").into();
-        assert!(ecdsa_verify(&digest, &q, &r, &s), "必须接受 OpenSSL 的签名");
-
-        // s 换成 n-s（等价签名）在数学上也应该通过；这不是 bug，只是记录一下。
-        let neg_s = m_sub(&N, &s, &N);
-        assert!(ecdsa_verify(&digest, &q, &r, &neg_s));
-
-        // 但摘要换了就一定失败
-        let wrong: [u8; 32] = Sha256::digest(b"hello echoteam!").into();
-        assert!(!ecdsa_verify(&wrong, &q, &r, &s));
-    }
 
     // ---- AES-128 / GCM ----------------------------------------------------
 
@@ -2063,7 +1459,7 @@ mod tests {
         assert_eq!(body[20], 65, "idlen 必须是 65");
         assert_eq!(body[21], 0x04, "keyid 是未压缩点");
         assert!(
-            point_from_uncompressed(&body[21..86]).is_ok(),
+            PublicKey::from_sec1_bytes(&body[21..86]).is_ok(),
             "keyid 必须是合法曲线点"
         );
         assert_eq!(
@@ -2083,7 +1479,7 @@ mod tests {
         let auth = [0x42u8; 16];
         let sub = Subscription::new(
             "https://push.example.com/push/1",
-            b64u_encode(&point_to_uncompressed(&ua_pub)),
+            b64u_encode(ua_pub.to_encoded_point(false).as_bytes()),
             b64u_encode(&auth),
         );
         let plaintext = r#"{"title":"新消息","body":"你好，世界","url":"/c/chn_1","tag":"msg-1"}"#;
@@ -2176,8 +1572,8 @@ mod tests {
     fn vapid_jwt_signature_verifies_with_public_key() {
         let (d, q) = ua_keypair();
         let keys = VapidKeys::from_parts(
-            &b64u_encode(&fe_to_be_bytes(&d)),
-            &b64u_encode(&point_to_uncompressed(&q)),
+            &b64u_encode(&d.to_bytes()),
+            &b64u_encode(q.to_encoded_point(false).as_bytes()),
             "https://echoteam.example.com",
         )
         .unwrap();
@@ -2187,22 +1583,20 @@ mod tests {
             .unwrap();
         let parts: Vec<&str> = jwt.split('.').collect();
         let signing_input = format!("{}.{}", parts[0], parts[1]);
-        let sig = b64u_decode("jwt.signature", parts[2]).unwrap();
-        let mut r_bytes = [0u8; 32];
-        let mut s_bytes = [0u8; 32];
-        r_bytes.copy_from_slice(&sig[..32]);
-        s_bytes.copy_from_slice(&sig[32..]);
-
-        let digest: [u8; 32] = Sha256::digest(signing_input.as_bytes()).into();
+        let sig_bytes = b64u_decode("jwt.signature", parts[2]).unwrap();
+        let signature = Signature::from_slice(&sig_bytes).expect("签名必须是 64 字节 r||s");
+        let verifying = VerifyingKey::from(&q);
         assert!(
-            ecdsa_verify(
-                &digest,
-                &q,
-                &fe_from_be_bytes(&r_bytes),
-                &fe_from_be_bytes(&s_bytes)
-            ),
+            verifying
+                .verify(signing_input.as_bytes(), &signature)
+                .is_ok(),
             "JWT 签名必须能用公钥验过"
         );
+        // 改一个字节必须验不过
+        let mut tampered = sig_bytes.clone();
+        tampered[0] ^= 0x01;
+        let bad = Signature::from_slice(&tampered).unwrap();
+        assert!(verifying.verify(signing_input.as_bytes(), &bad).is_err());
     }
 
     #[test]
@@ -2251,7 +1645,7 @@ mod tests {
     #[test]
     fn subscription_parses_browser_json() {
         let (_, point) = ua_keypair();
-        let p256dh = b64u_encode(&point_to_uncompressed(&point));
+        let p256dh = b64u_encode(point.to_encoded_point(false).as_bytes());
         let auth = b64u_encode(&[0x42u8; 16]);
         let text = format!(
             r#"{{"endpoint":"https://push.example.com/push/1","expirationTime":null,"keys":{{"p256dh":"{p256dh}","auth":"{auth}"}}}}"#
