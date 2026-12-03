@@ -563,12 +563,17 @@ struct ApprovalQuery {
     status: Option<String>,
 }
 
+/// 列出审批。
+///
+/// **管理员看全部，普通成员只看自己所在频道的**——与 `decide_approval` 的权限
+/// 保持一致（那里允许"管理员 或 该频道成员"）。最早这里是"仅管理员"，
+/// 结果被 @ 的普通成员收到 `approval_requested` 帧却拉不到列表（403），
+/// 审批卡片永远显示不出来。
 async fn list_approvals(
     State(state): State<AppState>,
     Authed { member }: Authed,
     Query(q): Query<ApprovalQuery>,
 ) -> Result<Json<Vec<ApprovalView>>, ApiFailure> {
-    require(&state, &member, Capability::ManageChannels)?;
     let status = q.status.as_deref().and_then(|s| match s {
         "pending" => Some(ApprovalStatus::Pending),
         "approved" => Some(ApprovalStatus::Approved),
@@ -576,14 +581,17 @@ async fn list_approvals(
         "expired" => Some(ApprovalStatus::Expired),
         _ => None,
     });
-    Ok(Json(
-        state
-            .store
-            .approvals_of(&member.workspace_id, status)
-            .iter()
-            .map(|r| approval_view(&state, r))
-            .collect(),
-    ))
+    let is_manager = member.role.is_manager();
+    let list: Vec<ApprovalView> = state
+        .store
+        .approvals_of(&member.workspace_id, status)
+        .iter()
+        .filter(|record| {
+            is_manager || state.store.is_channel_member(&record.channel_id, &member.id)
+        })
+        .map(|r| approval_view(&state, r))
+        .collect();
+    Ok(Json(list))
 }
 
 #[derive(Deserialize)]
