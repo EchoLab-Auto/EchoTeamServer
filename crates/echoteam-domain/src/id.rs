@@ -17,7 +17,7 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 pub fn mint(prefix: &str) -> String {
     let mut buf = [0u8; 16];
     fill_entropy(&mut buf);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed) as u64;
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut out = String::with_capacity(prefix.len() + 1 + 26);
     out.push_str(prefix);
     out.push('_');

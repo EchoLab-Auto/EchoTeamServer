@@ -169,6 +169,18 @@ name = "echoteam-agent-demo"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "echoteam-agent-sdk",
+ "echoteam-domain",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "echoteam-agent-sdk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
  "echoteam-domain",
  "futures-util",
  "serde",
@@ -176,7 +188,6 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.24.0",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

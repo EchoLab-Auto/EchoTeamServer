@@ -1,0 +1,16 @@
+[package]
+name = "echoteam-agent-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "EchoTeam Agent SDK：把连接、注册、重连与流式时序封装成几个原语"
+
+[dependencies]
+echoteam-domain = { path = "../echoteam-domain" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite = "0.24"
+futures-util.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
