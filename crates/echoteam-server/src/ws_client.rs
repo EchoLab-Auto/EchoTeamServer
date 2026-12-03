@@ -131,7 +131,11 @@ async fn run(socket: WebSocket, state: AppState, member_id: String) {
     }
 
     state.hub.unregister_client(conn_id);
-    dispatch::mark_presence(&state, &member_id, Presence::Offline);
+    // 多端登录：只有最后一条连接断开才算下线，否则关掉一个标签页会
+    // 把另一端也显示成离线。
+    if state.hub.client_count_of(&member_id) == 0 {
+        dispatch::mark_presence(&state, &member_id, Presence::Offline);
+    }
     tracing::info!(member = %member_id, "客户端连接关闭");
 }
 

@@ -110,6 +110,16 @@ impl Hub {
         inner.clients.remove(&conn_id);
     }
 
+    /// 某成员当前还有几条客户端连接（多端登录时用于判断是否真的下线）。
+    pub fn client_count_of(&self, member_id: &str) -> usize {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        inner
+            .clients
+            .values()
+            .filter(|c| c.member_id == member_id)
+            .count()
+    }
+
     /// 注销 Agent 连接。
     ///
     /// 已知局限：同一 Agent 重连时，旧连接的收尾任务可能晚于新连接注册而执行
@@ -153,7 +163,9 @@ impl Hub {
         let targets: HashSet<&str> = member_ids.iter().map(String::as_str).collect();
         for conn in inner.clients.values() {
             if targets.contains(conn.member_id.as_str()) {
-                // try_send：慢客户端直接丢帧（它有自己的补拉路径）
+                // try_send：客户端读得太慢时**丢帧**而不是阻塞整个广播。
+                // 代价是前端可能漏掉一条 MessageCreated；M0 没有游标补拉，
+                // 刷新页面即可恢复（M1 会用 seq 做增量补拉）。
                 let _ = conn.tx.try_send(frame.clone());
             }
         }
