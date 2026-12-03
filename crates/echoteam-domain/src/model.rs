@@ -38,12 +38,67 @@ pub enum Presence {
     Offline,
 }
 
+/// 工作区内的角色。权限判定见 `echoteam-server::permissions`，
+/// 但角色作为**身份的一部分**必须存在领域模型里——否则序列化给前端时
+/// 客户端无法决定"要不要显示成员管理入口"。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// 工作区所有者：唯一，可转移，拥有全部权限。
+    Owner,
+    /// 管理员：可管理成员与频道，但不能删工作区。
+    Admin,
+    /// 普通成员：能发消息、建频道、上传附件。
+    Member,
+    /// 访客：只能读被邀请的频道，不能建频道、不能 @ 全员。
+    Guest,
+}
+
+impl Default for Role {
+    fn default() -> Self {
+        Role::Member
+    }
+}
+
+impl Role {
+    /// 是否具备"管理"级别的权限（成员、频道、Webhook、审计）。
+    pub fn is_manager(self) -> bool {
+        matches!(self, Role::Owner | Role::Admin)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Owner => "owner",
+            Role::Admin => "admin",
+            Role::Member => "member",
+            Role::Guest => "guest",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "owner" => Some(Role::Owner),
+            "admin" => Some(Role::Admin),
+            "member" => Some(Role::Member),
+            "guest" => Some(Role::Guest),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
     pub id: Id,
+    /// 所属工作区（M3 多工作区：同一自然人跨工作区是两条成员记录）。
+    #[serde(default)]
+    pub workspace_id: Id,
     pub username: String,
     pub display_name: String,
     pub kind: MemberKind,
+    #[serde(default)]
+    pub role: Role,
+    #[serde(default)]
+    pub disabled: bool,
     #[serde(default)]
     pub presence: Presence,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -60,9 +115,12 @@ impl Member {
     pub fn new_human(username: &str, display_name: &str) -> Self {
         Self {
             id: mint("usr"),
+            workspace_id: String::new(),
             username: username.to_string(),
             display_name: display_name.to_string(),
             kind: MemberKind::Human,
+            role: Role::Member,
+            disabled: false,
             presence: Presence::Offline,
             avatar: None,
             title: None,
@@ -74,9 +132,12 @@ impl Member {
     pub fn new_agent(username: &str, display_name: &str, profile: AgentProfile) -> Self {
         Self {
             id: mint("agt"),
+            workspace_id: String::new(),
             username: username.to_string(),
             display_name: display_name.to_string(),
             kind: MemberKind::Agent,
+            role: Role::Member,
+            disabled: false,
             presence: Presence::Offline,
             avatar: None,
             title: None,
@@ -87,6 +148,22 @@ impl Member {
 
     pub fn is_agent(&self) -> bool {
         self.kind.is_agent()
+    }
+
+    /// 链式赋值工作区（构造时常忘了设，用 builder 比字段赋值更难漏）。
+    pub fn in_workspace(mut self, workspace_id: &str) -> Self {
+        self.workspace_id = workspace_id.to_string();
+        self
+    }
+
+    pub fn with_role(mut self, role: Role) -> Self {
+        self.role = role;
+        self
+    }
+
+    pub fn with_kind(mut self, kind: MemberKind) -> Self {
+        self.kind = kind;
+        self
     }
 }
 
@@ -171,10 +248,15 @@ pub enum ChannelKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Channel {
     pub id: Id,
+    #[serde(default)]
+    pub workspace_id: Id,
     pub name: String,
     #[serde(default)]
     pub topic: String,
     pub kind: ChannelKind,
+    /// M4 E2EE：加密频道。服务端只存密文块，Agent 不得加入。
+    #[serde(default)]
+    pub encrypted: bool,
     pub member_ids: Vec<Id>,
     #[serde(default)]
     pub pinned: bool,
@@ -192,9 +274,11 @@ impl Channel {
         let now = now_millis();
         Self {
             id: mint("chn"),
+            workspace_id: String::new(),
             name: name.to_string(),
             topic: String::new(),
             kind,
+            encrypted: false,
             member_ids,
             pinned: false,
             archived: false,
@@ -219,6 +303,8 @@ pub enum MessageState {
     Final,
     Cancelled,
     Failed,
+    /// 已撤回：正文被清空，只留"此消息已撤回"的痕迹。
+    Deleted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,6 +344,18 @@ pub enum Block {
     Notice {
         text: String,
     },
+    /// 密文块（M4 E2EE）：频道密钥加密后的消息正文。
+    ///
+    /// 服务端只搬运，不解密也不校验内容。`sender_key_id` 让接收方知道该用
+    /// 哪一份密钥信封（轮换密钥后旧消息仍用旧密钥）。
+    Encrypted {
+        /// base64(AES-GCM 密文)
+        ciphertext: String,
+        /// base64(12 字节 IV)
+        nonce: String,
+        /// 密钥版本（频道密钥轮换时递增）
+        key_version: u32,
+    },
     /// 附件（M2 接入对象存储后启用）。
     Attachment {
         name: String,
@@ -278,11 +376,28 @@ impl Block {
         Block::Notice { text: s.into() }
     }
 
+    pub fn reasoning(s: impl Into<String>) -> Self {
+        Block::Reasoning { text: s.into() }
+    }
+
+    pub fn encrypted(ciphertext: impl Into<String>, nonce: impl Into<String>, key_version: u32) -> Self {
+        Block::Encrypted {
+            ciphertext: ciphertext.into(),
+            nonce: nonce.into(),
+            key_version,
+        }
+    }
+
+    /// 消息是否含密文块（加密频道判定用）。
+    pub fn is_encrypted(&self) -> bool {
+        matches!(self, Block::Encrypted { .. })
+    }
+
     /// 检索/预览用的纯文本（不含工具与思考）。
     pub fn plain_text(&self) -> Option<&str> {
         match self {
             Block::Text { text } | Block::Reasoning { text } | Block::Notice { text } => Some(text),
-            Block::Tool { .. } | Block::Attachment { .. } => None,
+            Block::Tool { .. } | Block::Attachment { .. } | Block::Encrypted { .. } => None,
         }
     }
 }
@@ -302,6 +417,16 @@ pub struct Message {
     pub reply_to: Option<Id>,
     #[serde(default)]
     pub meta: MessageMeta,
+    /// M2：这条消息是第几层 Agent 触发的产物（0 = 人类发言）。
+    /// 用于限制"Agent 叫 Agent 叫 Agent"的链长，防自激。
+    #[serde(default)]
+    pub depth: i32,
+    /// 最后一次编辑时间（`None` = 从未编辑）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at: Option<i64>,
+    /// 撤回时间（软删：行仍在，`blocks` 清空、`state` 变 `Deleted`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<i64>,
 }
 
 impl Message {
@@ -318,6 +443,9 @@ impl Message {
             updated_at: now,
             reply_to: None,
             meta: MessageMeta::default(),
+            depth: 0,
+            edited_at: None,
+            deleted_at: None,
         }
     }
 

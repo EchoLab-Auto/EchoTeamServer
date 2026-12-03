@@ -1,20 +1,19 @@
 //! 首次启动的种子数据与示例 Agent 令牌。
 //!
-//! 两件容易做错的事：
+//! 三件容易做错的事：
 //!
 //! - **密钥只生成一次**：`token_secret` 为空时生成并写回配置文件，否则每次
-//!   重启都会让已发出的登录令牌全部失效。
+//!   重启都会让已发出的登录令牌全部失效；
 //! - **Agent 令牌只在创建时可见**：库里只存 sha256，明文写进
-//!   `data/agent-token.txt`（0600）供示例 Agent 读取；轮换就是重新生成一条
-//!   凭证并覆盖该文件。
+//!   `data/agent-token.txt`（0600）供示例 Agent 读取；
+//! - **多工作区**：首次启动建一个默认工作区，但 `bootstrap` 逻辑必须能被
+//!   "再建一个工作区"复用，而不是写死在启动路径里。
 
 use std::path::Path;
 
-use echoteam_domain::auth::hash_password;
 use echoteam_domain::id::{mint, now_millis};
 use echoteam_domain::model::{
-    AgentCapabilities, AgentCredential, AgentProfile, AgentTool, ChannelKind, Credential, Id,
-    Member,
+    AgentCapabilities, AgentCredential, AgentProfile, AgentTool, Member, Role, Workspace,
 };
 use echoteam_domain::Store;
 use sha2::{Digest, Sha256};
@@ -41,40 +40,110 @@ pub struct BootstrapReport {
     pub demo_agent_created: bool,
 }
 
-/// 保证库里有：工作区 + 初始管理员 + 至少一个公开频道 +（可选）示例 Agent。
+/// 保证库里有：至少一个工作区 + 初始管理员 + 公开频道 +（可选）示例 Agent。
 pub fn bootstrap(store: &Store, config: &Config) -> anyhow::Result<BootstrapReport> {
     let mut report = BootstrapReport::default();
 
-    let has_workspace = store.read(|doc| doc.workspace.is_some());
-    if has_workspace {
-        // 已有库：只做"示例 Agent 是否存在"的补齐
+    if !store.workspaces().is_empty() {
+        // 已有库：只补齐示例 Agent
         report.demo_agent_token = ensure_demo_agent(store, config, &mut report)?;
         return Ok(report);
     }
 
-    // 全新库：一次性建齐
-    let admin_password = config.admin_password.clone();
-    let admin_username = config.admin_username.clone();
-    let ws_name = config.workspace_name.clone();
-    store.mutate(|doc| {
-        let admin = Member::new_human(&admin_username, &admin_username);
-        let admin_id = admin.id.clone();
-        let (salt, hash, iterations) = hash_password(&admin_password);
-        doc.add_member(admin)?;
-        doc.init_workspace(&ws_name, doc.member(&admin_id).expect("刚插入").clone());
-        doc.credentials.push(Credential {
-            member_id: admin_id.clone(),
-            salt,
-            hash,
-            iterations,
-        });
-        doc.create_channel("general", ChannelKind::Public, vec![])?;
-        Ok(())
-    })?;
+    let (workspace, owner, general) =
+        store.bootstrap_workspace(&config.workspace_name, &config.admin_username, &config.admin_password)?;
     report.created_workspace = true;
     report.created_admin = true;
+    tracing::debug!(
+        workspace = %workspace.id,
+        owner = %owner.id,
+        channel = %general.id,
+        "初始工作区已建立"
+    );
     report.demo_agent_token = ensure_demo_agent(store, config, &mut report)?;
     Ok(report)
+}
+
+/// 再建一个工作区（M3 的 `POST /api/workspaces` 与启动种子共用）。
+///
+/// 规则：同一用户名在新工作区里成为 **owner**（他是创建者），密码材料沿用
+/// 他在旧工作区的（因为成员记录是分开的，这里显式复制一份）。
+pub fn create_workspace_for(
+    store: &Store,
+    name: &str,
+    creator: &Member,
+    with_demo_agent: bool,
+) -> anyhow::Result<(Workspace, Member)> {
+    let owner = Member::new_human(&creator.username, &creator.display_name)
+        .with_role(Role::Owner);
+    let workspace = store.create_workspace(name, &owner.id)?;
+    let owner = owner.in_workspace(&workspace.id);
+    store.add_member(&owner)?;
+    // 复制密码材料：新工作区里同一个自然人可以沿用同一套密码
+    if let Some(cred) = store.credential(&creator.id) {
+        store.set_password(&owner.id, &cred.salt, &cred.hash, cred.iterations)?;
+    }
+    let general = store.create_channel(
+        &workspace.id,
+        "general",
+        echoteam_domain::model::ChannelKind::Public,
+        vec![],
+    )?;
+    store.add_channel_members(&general.id, &[owner.id.clone()])?;
+
+    if with_demo_agent {
+        let token = mint("atk");
+        let hash = token_hash(&token);
+        let agent = Member::new_agent(DEMO_AGENT_USERNAME, "Echo", demo_profile()).in_workspace(&workspace.id);
+        let agent_id = agent.id.clone();
+        store.add_member(&agent)?;
+        store.set_agent_credential(&AgentCredential {
+            member_id: agent_id,
+            token_hash: hash,
+            created_at: now_millis(),
+            last_seen_at: None,
+        })?;
+        tracing::info!(
+            workspace = %workspace.name,
+            agent = DEMO_AGENT_USERNAME,
+            token = %token,
+            "新工作区的示例 Agent 令牌（仅本次可见）"
+        );
+    }
+
+    Ok((workspace, owner))
+}
+
+fn demo_profile() -> AgentProfile {
+    AgentProfile {
+        description: "示例 Agent：复述你的消息，并演示推理与工具调用块。".to_string(),
+        model: Some("echoteam-demo-v1".to_string()),
+        capabilities: AgentCapabilities {
+            streaming: true,
+            reasoning: true,
+            tool_calls: true,
+            multi_turn: true,
+            proactive: false,
+        },
+        tools: vec![
+            AgentTool {
+                name: "echo".to_string(),
+                description: "原样返回输入".to_string(),
+                requires_approval: false,
+            },
+            AgentTool {
+                name: "clock".to_string(),
+                description: "读取服务端时间".to_string(),
+                requires_approval: false,
+            },
+            AgentTool {
+                name: "cleanup".to_string(),
+                description: "删除临时文件（需要人工审批）".to_string(),
+                requires_approval: true,
+            },
+        ],
+        subscriptions: vec![],
+    }
 }
 
 /// 确保示例 Agent 存在，并返回可用的明文令牌（轮换时是新令牌）。
@@ -86,80 +155,38 @@ fn ensure_demo_agent(
     if !config.demo_agent {
         return Ok(None);
     }
-    let existing = store.read(|doc| {
-        doc.members
-            .iter()
-            .find(|m| m.username == DEMO_AGENT_USERNAME)
-            .map(|m| m.id.clone())
-    });
+    let Some(workspace) = store.workspaces().into_iter().next() else {
+        return Ok(None);
+    };
+    let existing = store.member_by_username(&workspace.id, DEMO_AGENT_USERNAME);
 
-    if let Some(agent_id) = existing {
+    if let Some(agent) = existing {
         // 已有 Agent：优先复用已生成的令牌文件，只有文件丢失才轮换
         if let Some(token) = read_agent_token(&config.agent_token_path()) {
-            let hash = token_hash(&token);
-            let matches = store.read(|doc| {
-                doc.agent_credentials
-                    .iter()
-                    .any(|c| c.member_id == agent_id && c.token_hash == hash)
-            });
-            if matches {
+            if store.has_agent_credential(&agent.id, &token_hash(&token)) {
                 return Ok(Some(token));
             }
         }
         let token = mint("atk");
-        let hash = token_hash(&token);
-        store.mutate(|doc| {
-            doc.agent_credentials.retain(|c| c.member_id != agent_id);
-            doc.agent_credentials.push(AgentCredential {
-                member_id: agent_id.clone(),
-                token_hash: hash.clone(),
-                created_at: now_millis(),
-                last_seen_at: None,
-            });
-            Ok(())
+        store.set_agent_credential(&AgentCredential {
+            member_id: agent.id.clone(),
+            token_hash: token_hash(&token),
+            created_at: now_millis(),
+            last_seen_at: None,
         })?;
         write_agent_token(&config.agent_token_path(), &token)?;
         return Ok(Some(token));
     }
 
     let token = mint("atk");
-    let hash = token_hash(&token);
-    store.mutate(|doc| {
-        let profile = AgentProfile {
-            description: "示例 Agent：复述你的消息，并演示推理与工具调用块。".to_string(),
-            model: Some("echoteam-demo-v1".to_string()),
-            capabilities: AgentCapabilities {
-                streaming: true,
-                reasoning: true,
-                tool_calls: true,
-                multi_turn: true,
-                proactive: false,
-            },
-            tools: vec![
-                AgentTool {
-                    name: "echo".to_string(),
-                    description: "原样返回输入".to_string(),
-                    requires_approval: false,
-                },
-                AgentTool {
-                    name: "clock".to_string(),
-                    description: "读取服务端时间".to_string(),
-                    requires_approval: false,
-                },
-            ],
-            subscriptions: vec![],
-        };
-        let agent = Member::new_agent(DEMO_AGENT_USERNAME, "Echo", profile);
-        let agent_id: Id = agent.id.clone();
-        doc.add_member(agent)?;
-        doc.agent_credentials.push(AgentCredential {
-            member_id: agent_id,
-            token_hash: hash,
-            created_at: now_millis(),
-            last_seen_at: None,
-        });
-        // 频道成员关系：公开频道已由 add_member 自动纳入
-        Ok(())
+    let agent = Member::new_agent(DEMO_AGENT_USERNAME, "Echo", demo_profile()).in_workspace(&workspace.id);
+    let agent_id = agent.id.clone();
+    store.add_member(&agent)?;
+    store.set_agent_credential(&AgentCredential {
+        member_id: agent_id,
+        token_hash: token_hash(&token),
+        created_at: now_millis(),
+        last_seen_at: None,
     })?;
     write_agent_token(&config.agent_token_path(), &token)?;
     report.demo_agent_created = true;
@@ -191,7 +218,7 @@ pub fn write_agent_token(path: &Path, token: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 生成一个新 Agent 的明文令牌与凭证记录（供 `POST /api/agents` 用）。
+/// 生成一个新 Agent 的明文令牌与凭证记录。
 pub fn mint_agent_credential(member_id: &str) -> (String, AgentCredential) {
     let token = mint("atk");
     let cred = AgentCredential {
@@ -201,4 +228,96 @@ pub fn mint_agent_credential(member_id: &str) -> (String, AgentCredential) {
         last_seen_at: None,
     };
     (token, cred)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_creates_workspace_owner_and_channel() {
+        let store = Store::in_memory();
+        let config = Config {
+            demo_agent: false,
+            ..Default::default()
+        };
+        let report = bootstrap(&store, &config).unwrap();
+        assert!(report.created_workspace);
+        assert!(report.created_admin);
+        let workspaces = store.workspaces();
+        assert_eq!(workspaces.len(), 1);
+        let owner = store.member(&workspaces[0].owner_id).unwrap();
+        assert_eq!(owner.role, Role::Owner);
+        assert!(store.credential(&owner.id).is_some());
+        assert!(!store.all_channels(&workspaces[0].id).is_empty());
+    }
+
+    #[test]
+    fn bootstrap_is_idempotent() {
+        let store = Store::in_memory();
+        let config = Config {
+            demo_agent: false,
+            ..Default::default()
+        };
+        bootstrap(&store, &config).unwrap();
+        let report2 = bootstrap(&store, &config).unwrap();
+        assert!(!report2.created_workspace, "第二次不应重建");
+        assert_eq!(store.workspaces().len(), 1);
+    }
+
+    #[test]
+    fn second_workspace_copies_password_and_makes_creator_owner() {
+        let store = Store::in_memory();
+        let config = Config {
+            demo_agent: false,
+            ..Default::default()
+        };
+        bootstrap(&store, &config).unwrap();
+        let first = store.workspaces()[0].clone();
+        let creator = store.member(&first.owner_id).unwrap();
+        let (ws2, owner2) = create_workspace_for(&store, "第二队", &creator, false).unwrap();
+        assert_ne!(ws2.id, first.id);
+        assert_eq!(owner2.role, Role::Owner);
+        assert_eq!(owner2.workspace_id, ws2.id);
+        assert_ne!(owner2.id, creator.id, "跨工作区是独立身份");
+        // 密码材料可复用
+        let cred = store.credential(&owner2.id).expect("应有凭证");
+        assert!(echoteam_domain::auth::verify_password(
+            "admin123",
+            &cred.salt,
+            &cred.hash,
+            cred.iterations
+        ));
+        // 两个工作区各自有自己的 general
+        assert_eq!(store.all_channels(&ws2.id).len(), 1);
+    }
+
+    #[test]
+    fn agent_token_hash_roundtrip() {
+        let token = mint("atk");
+        let hash = token_hash(&token);
+        let store = Store::in_memory();
+        let config = Config {
+            demo_agent: false,
+            ..Default::default()
+        };
+        bootstrap(&store, &config).unwrap();
+        let ws = store.workspaces()[0].clone();
+        let agent = Member::new_agent("probe", "Probe", demo_profile()).in_workspace(&ws.id);
+        let agent_id = agent.id.clone();
+        store.add_member(&agent).unwrap();
+        store
+            .set_agent_credential(&AgentCredential {
+                member_id: agent_id.clone(),
+                token_hash: hash.clone(),
+                created_at: now_millis(),
+                last_seen_at: None,
+            })
+            .unwrap();
+        assert_eq!(
+            store.member_by_agent_token(&hash).map(|m| m.id),
+            Some(agent_id)
+        );
+        assert!(store.member_by_agent_token(&token_hash("wrong")).is_none());
+    }
 }

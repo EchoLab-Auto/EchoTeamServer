@@ -1,20 +1,40 @@
-//! 消息发布后的统一收尾：广播给频道成员 + 按规则唤醒 Agent。
+//! 消息发布后的统一收尾：广播、唤醒 Agent、Webhook、推送。
 //!
-//! 这是"Agent 接入"真正落地的地方——人类发一条消息之后，服务端要回答三个
-//! 问题：谁看得见（可见性）、谁会响应（唤醒规则）、响应需要什么上下文
-//! （历史 + 指令）。三个答案都在这里产生，WS 层与 HTTP 层共用同一份。
+//! 这是"Agent 接入"真正落地的地方。人类发一条消息之后，服务端要回答五个
+//! 问题，答案全在这里产生，HTTP 与 WS 两层共用同一份：
+//!
+//! 1. 谁看得见（可见性 → `permissions::allow_read_channel`）
+//! 2. 谁会响应（唤醒规则 + 深度限制）
+//! 3. 响应需要什么上下文（历史 + 线程 + 轮次）
+//! 4. 谁要收到 Webhook（外部系统订阅）
+//! 5. 谁要收到离线推送（不在线的成员）
+//!
+//! 把这五件事放在一处，是为了避免"HTTP 发的消息会唤醒 Agent、WS 发的不会"
+//! 这类分裂——M0 就踩过（HTTP 侧唤醒、WS 侧漏了深度限制）。
 
 use echoteam_domain::id::mint;
-use echoteam_domain::model::{Block, Channel, ChannelKind, Id, Message, Presence};
+use echoteam_domain::model::{
+    Block, Channel, ChannelKind, Id, Member, MemberKind, Message, MessageState,
+    Presence, ToolStatus,
+};
 use echoteam_domain::protocol::{AgentOutbound, AgentTask, ServerFrame, Trigger, TriggerKind};
 
 use crate::hub::TaskState;
 use crate::state::AppState;
 
-/// 派发时附带给 Agent 的历史条数上限。
+/// 派发时附带的频道历史条数上限。
 pub const TASK_HISTORY_LIMIT: usize = 40;
+/// 线程内附带的条数上限。
+pub const TASK_THREAD_LIMIT: usize = 30;
+/// Agent 触发链的最大深度。
+///
+/// 3 层的含义：人类 → Agent A（depth 1）→ Agent B（depth 2）→ Agent C（depth 3）。
+/// 再往下不让继续，因为实际使用中几乎总是失控的互相踢皮球，而成本是线性的
+/// token 消耗。真正的多 Agent 协作应该由编排器显式发起，而不是靠 @ 链。
+pub const MAX_AGENT_DEPTH: i32 = 3;
 
-/// 把一条新消息广播给该频道的成员，并通知旁听的主动式 Agent。
+// ─────────────────────────── 广播 ───────────────────────────
+
 pub fn announce_message(state: &AppState, message: &Message) {
     let members = channel_members(state, &message.channel_id);
     state.hub.send_to_members(
@@ -24,32 +44,101 @@ pub fn announce_message(state: &AppState, message: &Message) {
         },
     );
     notify_proactive_agents(state, message);
+    publish_event(
+        state,
+        "message.create",
+        message.workspace_event_payload(),
+    );
+    notify_push(state, message);
 }
 
-/// 给订阅了该频道的主动式 Agent 推一份 `Message` 通知。
+/// 给不在线的频道成员发 Web Push。
 ///
-/// 与 `wake_agents` 的 `Task` 是两种东西：`Task` 要求响应，`Message` 只是
-/// 让旁听的 Agent 维持完整的频道上下文（它们可能在下一次被 @ 时需要历史）。
-fn notify_proactive_agents(state: &AppState, message: &Message) {
-    let targets = state.store.read(|doc| {
-        let Some(ch) = doc.channel(&message.channel_id) else {
-            return Vec::new();
-        };
-        doc.proactive_watchers(ch)
-    });
-    for agent_id in targets {
-        if agent_id == message.sender_id {
-            continue;
-        }
-        state
-            .hub
-            .send_to_agent(&agent_id, &AgentOutbound::Message {
-                message: message.clone(),
-            });
+/// 三个必要条件，缺一不可：
+/// 1. 服务端配了 VAPID（否则浏览器不该拿到订阅入口）；
+/// 2. 该成员在本频道有订阅记录；
+/// 3. 该成员**当前没有在线连接**——在线的人已经在 WS 上收到消息，
+///    再推一条通知只会让手机和桌面同时响。
+///
+/// 发送本身放在 `tokio::spawn` 里：推送服务通常要 100ms~2s，而这条路径
+/// 在发消息的请求线程上，不能等它。
+fn notify_push(state: &AppState, message: &Message) {
+    let Some(keys) = state.vapid.clone() else {
+        return;
+    };
+    let subs = state.store.push_subscriptions_for_channel(&message.channel_id);
+    if subs.is_empty() {
+        return;
     }
+    let sender_name = state
+        .store
+        .member(&message.sender_id)
+        .map(|m| m.display_name)
+        .unwrap_or_else(|| "有人".to_string());
+    let channel_name = state
+        .store
+        .channel(&message.channel_id)
+        .map(|c| c.name)
+        .unwrap_or_default();
+    let body = message.plain_text();
+    // 加密频道的正文服务端读不到——推送里只能写"你有一条加密消息"
+    let preview = if body.trim().is_empty() {
+        "（加密消息，请在应用内查看）".to_string()
+    } else {
+        let chars: String = body.chars().take(80).collect();
+        if body.chars().count() > 80 {
+            format!("{chars}…")
+        } else {
+            chars
+        }
+    };
+    // 提前把需要的字段摘出来：`message` 是借用，不能挪进 `spawn`
+    let sender_id = message.sender_id.clone();
+    let channel_id = message.channel_id.clone();
+    let state = state.clone();
+
+    tokio::spawn(async move {
+        for record in subs {
+            if record.member_id == sender_id {
+                continue; // 自己发的不推给自己
+            }
+            if state.hub.client_count_of(&record.member_id) > 0 {
+                continue; // 在线，实时链路已经送到
+            }
+            let sub = crate::push::Subscription::new(
+                record.endpoint.clone(),
+                record.p256dh.clone(),
+                record.auth.clone(),
+            );
+            let payload = crate::push::PushPayload::new(
+                format!("{sender_name} · {channel_name}"),
+                preview.clone(),
+            )
+            .with_url(format!("/c/{channel_id}"))
+            .with_tag(channel_id.clone());
+
+            match crate::push::send(
+                &keys,
+                &sub,
+                &payload,
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            {
+                Ok(true) => tracing::debug!(member = %record.member_id, "推送已送达"),
+                Ok(false) => {
+                    // 4xx：订阅已失效（用户清了站点数据 / 换浏览器），删掉
+                    tracing::info!(member = %record.member_id, "推送订阅失效，已删除");
+                    state
+                        .store
+                        .delete_push_subscription(&record.member_id, &record.endpoint);
+                }
+                Err(e) => tracing::warn!(member = %record.member_id, error = %e, "推送失败"),
+            }
+        }
+    });
 }
 
-/// 把一条消息的整份新状态广播出去（编辑、工具状态变化）。
 pub fn announce_update(state: &AppState, message: &Message) {
     let members = channel_members(state, &message.channel_id);
     state.hub.send_to_members(
@@ -58,9 +147,9 @@ pub fn announce_update(state: &AppState, message: &Message) {
             message: message.clone(),
         },
     );
+    publish_event(state, "message.update", message.workspace_event_payload());
 }
 
-/// 流式增量广播。
 pub fn announce_delta(
     state: &AppState,
     channel_id: &str,
@@ -78,49 +167,114 @@ pub fn announce_delta(
             delta: delta.to_string(),
         },
     );
+    // 增量不发 Webhook：一条流式消息会产生几十次 delta，转发它们只会把
+    // 订阅方的 QPS 打满，而订阅方本来只需要最终结果。
 }
 
-/// 消息状态变化广播。
-pub fn announce_state(state: &AppState, channel_id: &str, message_id: &str, state_: echoteam_domain::model::MessageState) {
+pub fn announce_state(
+    state: &AppState,
+    channel_id: &str,
+    message_id: &str,
+    new_state: MessageState,
+) {
     let members = channel_members(state, channel_id);
-    state.hub.send_to_members(
-        &members,
-        &ServerFrame::MessageStateChanged {
+    state
+        .hub
+        .send_to_members(&members, &ServerFrame::MessageStateChanged {
             channel_id: channel_id.to_string(),
             message_id: message_id.to_string(),
-            state: state_,
-        },
-    );
+            state: new_state,
+        });
 }
 
-fn channel_members(state: &AppState, channel_id: &str) -> Vec<Id> {
+/// 频道的成员 id 列表（广播目标）。
+pub fn channel_members(state: &AppState, channel_id: &str) -> Vec<Id> {
     state
         .store
-        .read(|doc| {
-            doc.channel(channel_id)
-                .map(|c| c.member_ids.clone())
-                .unwrap_or_default()
-        })
+        .channel_member_ids(channel_id)
 }
+
+/// 一条消息给 Webhook 的载荷（不带密文解不开的内容说明）。
+trait WorkspacePayload {
+    fn workspace_event_payload(&self) -> serde_json::Value;
+}
+
+impl WorkspacePayload for Message {
+    fn workspace_event_payload(&self) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id,
+            "channel_id": self.channel_id,
+            "seq": self.seq,
+            "sender_id": self.sender_id,
+            "state": format!("{:?}", self.state).to_lowercase(),
+            "text": self.plain_text(),
+            "blocks": self.blocks,
+            "created_at": self.created_at,
+            "reply_to": self.reply_to,
+            "mentions": self.meta.mentions,
+        })
+    }
+}
+
+// ─────────────────────────── 唤醒 ───────────────────────────
 
 /// 触发消息之后，按规则唤醒 Agent。
 ///
-/// 规则（与 `Document::agents_to_wake` 配套）：
-/// - 文本里 `@username` 命中 → `Mention`（无论 Agent 是否有 proactive 能力）；
-/// - 单聊频道 → 对方若是 Agent 则 `Dm`；
-/// - `proactive` 能力的 Agent 且（无订阅限制或订阅了该频道）→ `Proactive`。
+/// 规则（与 `Store::agents_to_wake` 配套）：
+/// - 文本里 `@username` 命中 → `Mention`（无论 Agent 是否 proactive）；
+/// - 单聊 → `Dm`；
+/// - `proactive` 且（无订阅限制或订阅了该频道）→ `Proactive`。
 ///
-/// 离线的 Agent 不会静默吞掉消息：给触发者回一条错误帧，让 UI 能提示。
+/// 三类边界必须显式处理，否则会静默失效：
+/// - **加密频道**：Agent 拿不到密钥，不派发（回一条说明）；
+/// - **深度超限**：不再继续，回一条说明；
+/// - **Agent 离线**：回 `agent_offline`，消息本身已落库。
 pub fn wake_agents(state: &AppState, channel: &Channel, trigger: &Message) {
     let triggerer = trigger.sender_id.clone();
-    let targets = state.store.read(|doc| doc.agents_to_wake(channel, trigger));
+    let targets = state.store.agents_to_wake(channel, trigger);
+    if targets.is_empty() {
+        return;
+    }
     let is_dm = channel.kind == ChannelKind::Dm;
 
     for (agent_id, mentioned) in targets {
-        // Agent 自己发的消息不触发（防自激循环）
         if agent_id == trigger.sender_id {
+            continue; // 防自激
+        }
+        let agent_name = state
+            .store
+            .member(&agent_id)
+            .map(|m| m.display_name.clone())
+            .unwrap_or_else(|| agent_id.clone());
+
+        // ① 加密频道
+        if channel.encrypted {
+            state.hub.send_to_member(
+                &triggerer,
+                &ServerFrame::error(
+                    "encrypted_channel",
+                    format!("{agent_name} 无法加入加密频道（服务端没有频道密钥）"),
+                ),
+            );
             continue;
         }
+
+        // ② 深度限制（只有被 @ 才需要提示，proactive 静默跳过）
+        if trigger.depth >= MAX_AGENT_DEPTH {
+            if mentioned {
+                state.hub.send_to_member(
+                    &triggerer,
+                    &ServerFrame::error(
+                        "depth_exceeded",
+                        format!(
+                            "Agent 触发链已达上限（{MAX_AGENT_DEPTH} 层），{agent_name} 不会再被唤起"
+                        ),
+                    ),
+                );
+            }
+            continue;
+        }
+
         let kind = if mentioned {
             TriggerKind::Mention
         } else if is_dm {
@@ -129,11 +283,7 @@ pub fn wake_agents(state: &AppState, channel: &Channel, trigger: &Message) {
             TriggerKind::Proactive
         };
 
-        let agent_name = state
-            .store
-            .read(|doc| doc.member(&agent_id).map(|m| m.display_name.clone()))
-            .unwrap_or_else(|| agent_id.clone());
-
+        // ③ 离线
         if !state.hub.agent_online(&agent_id) {
             state.hub.send_to_member(
                 &triggerer,
@@ -152,112 +302,177 @@ pub fn wake_agents(state: &AppState, channel: &Channel, trigger: &Message) {
             continue;
         }
 
-        let task_id = mint("tsk");
-        let history = state
-            .store
-            .read(|doc| doc.channel_messages(&channel.id, None, TASK_HISTORY_LIMIT).0);
-        let instruction = build_instruction(state, channel, trigger, &agent_id, kind);
-        let task = AgentTask {
-            task_id: task_id.clone(),
-            channel: channel.clone(),
-            trigger: Trigger {
-                kind,
-                message: trigger.clone(),
-                mentioned_by: Some(triggerer.clone()),
-            },
-            history,
-            instruction,
-        };
-
-        state.hub.track_task(TaskState {
-            task_id: task_id.clone(),
-            agent_id: agent_id.clone(),
-            channel_id: channel.id.clone(),
-            trigger_message_id: trigger.id.clone(),
-            message_id: None,
-        });
-
-        if !state
-            .hub
-            .send_to_agent(&agent_id, &AgentOutbound::Task { task })
-        {
-            state.hub.finish_task(&task_id);
-            state.hub.send_to_member(
-                &triggerer,
-                &ServerFrame::error("agent_unreachable", format!("{agent_name} 的连接已断开")),
-            );
-            continue;
-        }
-
-        // 忙碌度广播：客户端据此渲染"思考中"
-        let active = state.hub.agent_active_tasks(&agent_id);
-        state.hub.broadcast(&ServerFrame::AgentActivity {
-            member_id: agent_id.clone(),
-            active_tasks: active,
-        });
-        mark_presence(state, &agent_id, Presence::Busy);
+        dispatch_task(state, channel, trigger, &agent_id, &agent_name, kind);
     }
 }
 
-/// 给 Agent 的指令文本：明确告诉它"为什么被叫来、要回什么"。
-fn build_instruction(
+fn dispatch_task(
     state: &AppState,
     channel: &Channel,
     trigger: &Message,
     agent_id: &str,
+    agent_name: &str,
     kind: TriggerKind,
-) -> String {
-    let agent_name = state
+) {
+    let task_id = mint("tsk");
+    let (history, thread, turn_index) = build_context(state, channel, trigger, agent_id);
+    let instruction = build_instruction(state, channel, trigger, agent_name, kind, turn_index);
+    let task = AgentTask {
+        task_id: task_id.clone(),
+        channel: channel.clone(),
+        trigger: Trigger {
+            kind,
+            message: trigger.clone(),
+            mentioned_by: Some(trigger.sender_id.clone()),
+        },
+        history,
+        thread,
+        turn_index,
+        instruction,
+    };
+
+    state.hub.track_task(TaskState {
+        task_id: task_id.clone(),
+        agent_id: agent_id.to_string(),
+        channel_id: channel.id.clone(),
+        trigger_message_id: trigger.id.clone(),
+        message_id: None,
+    });
+
+    if !state
+        .hub
+        .send_to_agent(agent_id, &AgentOutbound::Task { task })
+    {
+        state.hub.finish_task(&task_id);
+        state.hub.send_to_member(
+            &trigger.sender_id,
+            &ServerFrame::error("agent_unreachable", format!("{agent_name} 的连接已断开")),
+        );
+        return;
+    }
+
+    let active = state.hub.agent_active_tasks(agent_id);
+    state.hub.broadcast(&ServerFrame::AgentActivity {
+        member_id: agent_id.to_string(),
+        active_tasks: active,
+    });
+    mark_presence(state, agent_id, Presence::Busy);
+}
+
+/// 组装给 Agent 的上下文：频道历史 + 线程 + 该 Agent 在本频道的轮次。
+fn build_context(
+    state: &AppState,
+    channel: &Channel,
+    trigger: &Message,
+    agent_id: &str,
+) -> (Vec<Message>, Vec<Message>, i32) {
+    let (history, _) = state
         .store
-        .read(|doc| doc.member(agent_id).map(|m| m.display_name.clone()))
-        .unwrap_or_else(|| "agent".to_string());
+        .channel_messages(&channel.id, None, TASK_HISTORY_LIMIT);
+
+    // 线程：触发消息若在某个线程里，把它上面那串回复一起带上，
+    // 这样 Agent 看到的是"完整的一段对话"而不是孤零零一句话。
+    let thread = match &trigger.reply_to {
+        Some(parent_id) => {
+            let mut chain = state.store.replies_to(parent_id);
+            if let Some(parent) = state.store.message(parent_id) {
+                chain.insert(0, parent);
+            }
+            chain.truncate(TASK_THREAD_LIMIT);
+            chain
+        }
+        None => Vec::new(),
+    };
+
+    // 轮次：本频道里该 Agent 已经产出过多少条消息（含流式中的）
+    let turn_index = history
+        .iter()
+        .filter(|m| m.sender_id == agent_id && m.state != MessageState::Deleted)
+        .count() as i32;
+
+    (history, thread, turn_index)
+}
+
+/// 给 Agent 的指令文本：明确回答"为什么被叫来、上下文是什么、要做什么"。
+fn build_instruction(
+    state: &AppState,
+    channel: &Channel,
+    trigger: &Message,
+    agent_name: &str,
+    kind: TriggerKind,
+    turn_index: i32,
+) -> String {
     let sender_name = state
         .store
-        .read(|doc| {
-            doc.member(&trigger.sender_id)
-                .map(|m| m.display_name.clone())
-        })
+        .member(&trigger.sender_id)
+        .map(|m| display_of(&m))
         .unwrap_or_else(|| trigger.sender_id.clone());
     let body = trigger.plain_text();
     let reason = match kind {
-        TriggerKind::Mention => format!("{sender_name} 在频道「{}」里 @ 了你。", channel.name),
+        TriggerKind::Mention => format!(
+            "{sender_name} 在频道「{}」里 @ 了你。",
+            channel.name
+        ),
         TriggerKind::Dm => format!("{sender_name} 在单聊里给你发了一条消息。"),
-        TriggerKind::Proactive => format!("频道「{}」有新消息。", channel.name),
-        TriggerKind::Manual => format!("{sender_name} 手动请你处理频道「{}」的消息。", channel.name),
+        TriggerKind::Proactive => format!("频道「{}」有新消息（你订阅了这个频道）。", channel.name),
+        TriggerKind::Manual => format!(
+            "{sender_name} 手动请你处理频道「{}」的消息。",
+            channel.name
+        ),
+    };
+    let turn_note = if turn_index == 0 {
+        String::new()
+    } else {
+        format!("\n这是你在该频道的第 {} 轮对话，请保持与前文一致的立场。", turn_index + 1)
+    };
+    let reply_note = match &trigger.reply_to {
+        Some(parent) => format!("\n这条消息是对消息 {parent} 的回复（线程上下文已一并提供）。"),
+        None => String::new(),
     };
     format!(
-        "{reason}\n你是 {agent_name}。请针对下面的消息给出回复（可以直接回答，也可以先说明思路）：\n\n{body}"
+        "{reason}\n你是 {agent_name}。请针对下面的消息给出回复（可以直接回答，也可以先说明思路）：\n\n{body}{turn_reply}"
+        ,
+        turn_reply = format!("{turn_note}{reply_note}")
     )
 }
 
-/// 更新在线状态并广播（只在真正变化时广播）。
+fn display_of(member: &Member) -> String {
+    if member.kind == MemberKind::Agent {
+        format!("{}（Agent）", member.display_name)
+    } else {
+        member.display_name.clone()
+    }
+}
+
+// ─────────────────────────── 主动式旁听 ───────────────────────────
+
+/// 给订阅了该频道的主动式 Agent 推一份 `Message` 通知。
+///
+/// 与 `Task` 的区别：`Task` 要求响应，`Message` 只让旁听者维持完整上下文。
+fn notify_proactive_agents(state: &AppState, message: &Message) {
+    let targets = state.store.read_proactive_watchers(&message.channel_id);
+    for agent_id in targets {
+        if agent_id == message.sender_id {
+            continue;
+        }
+        state
+            .hub
+            .send_to_agent(&agent_id, &AgentOutbound::Message {
+                message: message.clone(),
+            });
+    }
+}
+
+// ─────────────────────────── 状态与权限 ───────────────────────────
+
 pub fn mark_presence(state: &AppState, member_id: &str, presence: Presence) {
-    let changed = state
-        .store
-        .mutate_volatile(|doc| doc.set_presence(member_id, presence));
+    let changed = state.store.set_presence(member_id, presence);
     if changed.is_some() {
         state.hub.broadcast(&ServerFrame::PresenceChanged {
             member_id: member_id.to_string(),
             presence,
         });
     }
-}
-
-/// 校验成员能否在频道发言（公开频道人人可发；私有/DM 必须是成员）。
-pub fn can_post(state: &AppState, member_id: &str, channel_id: &str) -> bool {
-    state.store.read(|doc| {
-        let Some(ch) = doc.channel(channel_id) else {
-            return false;
-        };
-        if doc.member(member_id).is_none() {
-            return false;
-        }
-        match ch.kind {
-            ChannelKind::Public => true,
-            // 私有频道与单聊只对成员开放（频道成员关系是唯一判据，频道内不再细分）
-            ChannelKind::Private | ChannelKind::Dm => ch.has_member(member_id),
-        }
-    })
 }
 
 /// 把纯文本转成一个 text 块（HTTP/WS 的便利路径共用）。
@@ -271,4 +486,141 @@ pub fn blocks_from_input(blocks: Vec<Block>, text: Option<String>) -> Vec<Block>
         }
     }
     blocks
+}
+
+/// 从块里收集附件 id（`Block::Attachment` 的 `url` 里带 `att_xxx`）。
+pub fn attachment_ids(blocks: &[Block]) -> Vec<String> {
+    blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Attachment { url, .. } => {
+                // 约定：url = `/api/attachments/<id>/<filename>`
+                url.split('/')
+                    .find(|seg| seg.starts_with("att_"))
+                    .map(str::to_string)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// 把工具调用块标记成"等待审批"，前端据此渲染审批按钮。
+#[allow(dead_code)] // 供 SDK/测试使用；线上路径由 approval 帧驱动
+pub fn mark_tool_pending_approval(blocks: &mut [Block], call_id: &str, reason: &str) {
+    for block in blocks.iter_mut() {
+        if let Block::Tool {
+            call_id: id,
+            status,
+            error,
+            ..
+        } = block
+        {
+            if id == call_id {
+                *status = ToolStatus::Running;
+                *error = Some(format!("等待审批：{reason}"));
+            }
+        }
+    }
+}
+
+// ─────────────────────────── 事件外发 ───────────────────────────
+
+/// 发布一个业务事件：写 Webhook 队列 + 触发离线推送。
+///
+/// 由 `main` 里的后台 worker 异步投递，这里只落库，保证请求路径不变慢。
+pub fn publish_event(state: &AppState, event: &str, payload: serde_json::Value) {
+    let workspace_id = payload
+        .get("workspace_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| {
+            payload
+                .get("channel_id")
+                .and_then(|v| v.as_str())
+                .and_then(|cid| state.store.channel(cid))
+                .map(|c| c.workspace_id)
+        });
+    let Some(workspace_id) = workspace_id else {
+        return;
+    };
+    let hooks = state.store.webhooks_of(&workspace_id);
+    for hook in hooks {
+        if !hook.matches(event) {
+            continue;
+        }
+        let envelope = serde_json::json!({
+            "event": event,
+            "workspace_id": workspace_id,
+            "delivered_at": echoteam_domain::id::now_millis(),
+            "data": payload,
+        });
+        let _ = state.store.enqueue_delivery(&hook.id, event, &envelope);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_from_input_prefers_explicit_blocks() {
+        let explicit = vec![Block::text("a")];
+        assert_eq!(
+            blocks_from_input(explicit.clone(), Some("b".into())),
+            explicit
+        );
+        assert_eq!(
+            blocks_from_input(vec![], Some("b".into())),
+            vec![Block::text("b")]
+        );
+        // 纯空白不算内容
+        assert!(blocks_from_input(vec![], Some("   ".into())).is_empty());
+    }
+
+    #[test]
+    fn attachment_ids_extracted_from_url() {
+        let blocks = vec![
+            Block::text("看图"),
+            Block::Attachment {
+                name: "a.png".into(),
+                url: "/api/attachments/att_abc123/a.png".into(),
+                mime: "image/png".into(),
+                size: 10,
+            },
+        ];
+        assert_eq!(attachment_ids(&blocks), vec!["att_abc123"]);
+    }
+
+    #[test]
+    fn pending_approval_marks_only_target_tool() {
+        let mut blocks = vec![
+            Block::Tool {
+                call_id: "c1".into(),
+                name: "shell".into(),
+                input: "rm x".into(),
+                output: None,
+                status: ToolStatus::Running,
+                error: None,
+            },
+            Block::Tool {
+                call_id: "c2".into(),
+                name: "echo".into(),
+                input: "hi".into(),
+                output: None,
+                status: ToolStatus::Running,
+                error: None,
+            },
+        ];
+        mark_tool_pending_approval(&mut blocks, "c1", "需要人工确认");
+        match &blocks[0] {
+            Block::Tool { error, .. } => {
+                assert!(error.as_deref().unwrap().contains("等待审批"))
+            }
+            _ => panic!(),
+        }
+        match &blocks[1] {
+            Block::Tool { error, .. } => assert!(error.is_none()),
+            _ => panic!(),
+        }
+    }
 }

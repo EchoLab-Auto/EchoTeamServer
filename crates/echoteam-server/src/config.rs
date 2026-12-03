@@ -32,6 +32,23 @@ pub struct Config {
     /// 不存在就只提供 API。开发期用 vite 代理时不需要它。
     #[serde(default)]
     pub web_dir: Option<PathBuf>,
+    /// 单个附件上限（字节）。默认 25 MB——与多数 IM 的图片/文档上限同量级。
+    pub max_upload_bytes: u64,
+    /// 工作区附件总配额（字节）。默认 2 GB。
+    pub workspace_quota_bytes: i64,
+    /// 工具审批的超时（秒）：超时的 pending 审批转 expired，Agent 会收到拒绝。
+    pub approval_timeout_secs: i64,
+    /// Webhook 投递 worker 的轮询间隔（秒）。
+    pub webhook_poll_secs: u64,
+    /// VAPID 私钥（base64url）；留空则自动生成一对并回写配置。
+    #[serde(default)]
+    pub vapid_private_key: String,
+    /// VAPID 公钥（base64url）。
+    #[serde(default)]
+    pub vapid_public_key: String,
+    /// VAPID subject（`mailto:` 或 URL）。
+    #[serde(default)]
+    pub vapid_subject: String,
 }
 
 impl Default for Config {
@@ -50,6 +67,13 @@ impl Default for Config {
                 "http://127.0.0.1:5173".to_string(),
             ],
             web_dir: None,
+            max_upload_bytes: 25 * 1024 * 1024,
+            workspace_quota_bytes: 2 * 1024 * 1024 * 1024,
+            approval_timeout_secs: 600,
+            webhook_poll_secs: 5,
+            vapid_private_key: String::new(),
+            vapid_public_key: String::new(),
+            vapid_subject: "mailto:admin@example.com".to_string(),
         }
     }
 }
@@ -68,6 +92,11 @@ impl Config {
             Self::default()
         };
         cfg.apply_env();
+        // 空 subject 会让 VAPID 的 JWT `sub` 缺失（推送服务直接 403），
+        // 而"配置文件里写了个空串"是最容易发生的形态。
+        if cfg.vapid_subject.trim().is_empty() {
+            cfg.vapid_subject = "mailto:admin@example.com".to_string();
+        }
         Ok(cfg)
     }
 
@@ -96,6 +125,20 @@ impl Config {
         if let Some(v) = env::<i64>("ECHOTEAM_TOKEN_TTL_SECS") {
             self.token_ttl_secs = v;
         }
+        if let Some(v) = env::<u64>("ECHOTEAM_MAX_UPLOAD_MB") {
+            self.max_upload_bytes = v * 1024 * 1024;
+        }
+        if let Some(v) = env::<i64>("ECHOTEAM_QUOTA_MB") {
+            self.workspace_quota_bytes = v * 1024 * 1024;
+        }
+        if let Some(v) = env::<i64>("ECHOTEAM_APPROVAL_TIMEOUT_SECS") {
+            self.approval_timeout_secs = v;
+        }
+        if let Ok(v) = std::env::var("ECHOTEAM_VAPID_SUBJECT") {
+            if !v.trim().is_empty() {
+                self.vapid_subject = v;
+            }
+        }
         if let Ok(v) = std::env::var("ECHOTEAM_WEB_DIR") {
             self.web_dir = if v.trim().is_empty() {
                 None
@@ -105,7 +148,13 @@ impl Config {
         }
     }
 
+    /// SQLite 库路径。
     pub fn document_path(&self) -> PathBuf {
+        self.data_dir.join("echoteam.db")
+    }
+
+    /// M0 时代的 JSON 文档路径（仅迁移时读）。
+    pub fn legacy_json_path(&self) -> PathBuf {
         self.data_dir.join("echoteam.json")
     }
 
@@ -113,17 +162,4 @@ impl Config {
         self.data_dir.join("agent-token.txt")
     }
 
-    /// 首次运行时把配置写回磁盘（密钥持久化，重启后令牌仍然有效）。
-    pub fn persist_if_missing(&self, path: &std::path::Path) -> anyhow::Result<()> {
-        if path.exists() {
-            return Ok(());
-        }
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        std::fs::write(path, serde_json::to_vec_pretty(self)?)?;
-        Ok(())
-    }
 }

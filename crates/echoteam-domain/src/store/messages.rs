@@ -1,0 +1,664 @@
+//! 消息、流式增量、未读与搜索。
+//!
+//! ## 为什么 seq 必须由数据库分配
+//!
+//! `seq` 是频道内单调水位，客户端靠它排序、补拉、算未读。如果由应用层
+//! `max(seq)+1` 算出来再插入，两个并发发送会拿到同一个值（`UNIQUE(channel_id,
+//! seq)` 会拒绝其中一个——那还算好的）；更糟的是重试路径可能插进重复。
+//! 所以这里在**同一个事务**里读 `channels.last_seq`、`+1`、写回、再插消息。
+//!
+//! ## 搜索为什么用 LIKE 而不是 FTS5
+//!
+//! SQLite 的 FTS5 对中文没有分词支持（`unicode61` 只按空格/标点切词，整句中文
+//! 会变成一个 token），配 `trigram` 分词器又要求 3 字以上且索引膨胀数倍。
+//! 本产品的消息量级（单工作区十万级）下，`LIKE '%词%'` 配合频道/时间范围过滤
+//! 已经够快，且**中文子串匹配天然正确**。等真需要相关性排序时再上 FTS5 + 外部
+//! 分词器，那是另一件事。
+
+use rusqlite::Row;
+
+use crate::id::{mint, now_millis};
+use crate::model::{Block, Message, MessageMeta, MessageState};
+
+use super::{json_col, to_json, Store, StoreError};
+
+const MESSAGE_COLS: &str = "id, channel_id, seq, sender_id, blocks, state, created_at, \
+                            updated_at, reply_to, agent_run, mentions, depth, edited_at, deleted_at";
+
+fn map_message(row: &Row<'_>) -> Result<Message, StoreError> {
+    let blocks_json: String = row.get(4)?;
+    let blocks: Vec<Block> = serde_json::from_str(&blocks_json).unwrap_or_default();
+    let state: String = row.get(5)?;
+    let mentions: Vec<String> = json_col(row, 10)?.unwrap_or_default();
+    Ok(Message {
+        id: row.get(0)?,
+        channel_id: row.get(1)?,
+        seq: row.get::<_, i64>(2)? as u64,
+        sender_id: row.get(3)?,
+        blocks,
+        state: match state.as_str() {
+            "streaming" => MessageState::Streaming,
+            "cancelled" => MessageState::Cancelled,
+            "failed" => MessageState::Failed,
+            "deleted" => MessageState::Deleted,
+            _ => MessageState::Final,
+        },
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+        reply_to: row.get(8)?,
+        meta: MessageMeta {
+            agent_run: json_col(row, 9)?,
+            mentions,
+            client_msg_id: None, // 需要时由 insert_message 的调用方另行读取
+        },
+        depth: row.get::<_, i64>(11)? as i32,
+        edited_at: row.get(12)?,
+        deleted_at: row.get(13)?,
+    })
+}
+
+/// 插入消息时要带的可选字段。
+#[derive(Debug, Default, Clone)]
+pub struct NewMessage {
+    pub reply_to: Option<String>,
+    pub meta: MessageMeta,
+    /// 触发链深度（0 = 人类发言；Agent 回应时 = 触发消息 depth + 1）。
+    pub depth: i32,
+}
+
+impl Store {
+    // ───────────────── 读 ─────────────────
+
+    pub fn message(&self, id: &str) -> Option<Message> {
+        let mut msg = self
+            .query_one(
+                &format!("SELECT {MESSAGE_COLS} FROM messages WHERE id = ?1"),
+                [id],
+                map_message,
+            )
+            .ok()
+            .flatten()?;
+        msg.meta.client_msg_id = self
+            .query_one(
+                "SELECT client_msg_id FROM messages WHERE id = ?1",
+                [id],
+                |row| Ok(row.get::<_, Option<String>>(0)?),
+            )
+            .ok()
+            .flatten()
+            .flatten();
+        Some(msg)
+    }
+
+    /// 频道内消息，升序。
+    ///
+    /// `before_seq` 为 `Some` 时取更早的一页（分页向下翻历史）；
+    /// 为 `None` 时取最新 `limit` 条。返回值第二项表示"还有更早的"。
+    pub fn channel_messages(
+        &self,
+        channel_id: &str,
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> (Vec<Message>, bool) {
+        let limit = limit.clamp(1, 500) as i64;
+        // 先按倒序取 limit+1 条，再反转——这样才知道有没有更多
+        let mut rows = self
+            .query_all(
+                &format!(
+                    "SELECT {MESSAGE_COLS} FROM messages WHERE channel_id = ?1 \
+                     AND (?2 IS NULL OR seq < ?2) ORDER BY seq DESC LIMIT ?3"
+                ),
+                rusqlite::params![
+                    channel_id,
+                    before_seq.map(|s| s as i64),
+                    limit + 1
+                ],
+                map_message,
+            )
+            .unwrap_or_default();
+        let has_more = rows.len() as i64 > limit;
+        if has_more {
+            rows.truncate(limit as usize);
+        }
+        rows.reverse();
+        (rows, has_more)
+    }
+
+    /// 某消息之后的所有消息（重连补拉用）。
+    pub fn messages_after(&self, channel_id: &str, after_seq: u64, limit: usize) -> Vec<Message> {
+        self.query_all(
+            &format!(
+                "SELECT {MESSAGE_COLS} FROM messages WHERE channel_id = ?1 AND seq > ?2 \
+                 ORDER BY seq ASC LIMIT ?3"
+            ),
+            rusqlite::params![channel_id, after_seq as i64, limit.clamp(1, 500) as i64],
+            map_message,
+        )
+        .unwrap_or_default()
+    }
+
+    /// 某条消息的全部回复（线程视图）。
+    pub fn replies_to(&self, message_id: &str) -> Vec<Message> {
+        self.query_all(
+            &format!(
+                "SELECT {MESSAGE_COLS} FROM messages WHERE reply_to = ?1 ORDER BY seq ASC"
+            ),
+            [message_id],
+            map_message,
+        )
+        .unwrap_or_default()
+    }
+
+    /// 由客户端消息 id 找已落库的消息（重发幂等）。
+    pub fn message_by_client_id(&self, channel_id: &str, client_msg_id: &str) -> Option<Message> {
+        self.query_one(
+            &format!(
+                "SELECT {MESSAGE_COLS} FROM messages WHERE channel_id = ?1 AND client_msg_id = ?2"
+            ),
+            rusqlite::params![channel_id, client_msg_id],
+            map_message,
+        )
+        .ok()
+        .flatten()
+    }
+
+    // ───────────────── 写 ─────────────────
+
+    /// 追加消息：分配 seq、推进频道水位、更新最后活跃时间（同一事务）。
+    pub fn insert_message(
+        &self,
+        workspace_id: &str,
+        channel_id: &str,
+        sender_id: &str,
+        blocks: Vec<Block>,
+        state: MessageState,
+        extra: NewMessage,
+    ) -> Result<Message, StoreError> {
+        let blocks_json = to_json(&blocks)?;
+        let agent_run_json = match &extra.meta.agent_run {
+            Some(r) => Some(to_json(r)?),
+            None => None,
+        };
+        let mentions_json = to_json(&extra.meta.mentions)?;
+        let id = mint("msg");
+        let now = now_millis();
+        let client_msg_id = extra.meta.client_msg_id.clone();
+        let seq = self.tx(|tx| {
+            let current: i64 = tx.query_row(
+                "SELECT last_seq FROM channels WHERE id = ?1",
+                [channel_id],
+                |row| row.get(0),
+            )?;
+            let seq = current + 1;
+            let changed = tx.execute(
+                "UPDATE channels SET last_seq = ?2, last_message_at = ?3 WHERE id = ?1",
+                rusqlite::params![channel_id, seq, now],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound(format!("频道 {channel_id}")));
+            }
+            tx.execute(
+                "INSERT INTO messages (id, workspace_id, channel_id, seq, sender_id, blocks, state, \
+                 created_at, updated_at, reply_to, agent_run, mentions, client_msg_id, depth) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                rusqlite::params![
+                    id,
+                    workspace_id,
+                    channel_id,
+                    seq,
+                    sender_id,
+                    blocks_json,
+                    state_str(state),
+                    now,
+                    now,
+                    extra.reply_to,
+                    agent_run_json,
+                    mentions_json,
+                    client_msg_id,
+                    extra.depth as i64,
+                ],
+            )?;
+            Ok(seq)
+        })?;
+
+        Ok(Message {
+            id,
+            channel_id: channel_id.to_string(),
+            seq: seq as u64,
+            sender_id: sender_id.to_string(),
+            blocks,
+            state,
+            created_at: now,
+            updated_at: now,
+            reply_to: extra.reply_to,
+            meta: extra.meta,
+            depth: extra.depth,
+            edited_at: None,
+            deleted_at: None,
+        })
+    }
+
+    /// 追加增量到某个 text/reasoning 块。
+    ///
+    /// 读-改-写在**同一事务**里完成：并发两个 delta 落到同一块时，SQLite 的
+    /// 写锁保证不会丢更新（否则流式输出会出现"某些字消失"）。
+    pub fn apply_delta(
+        &self,
+        message_id: &str,
+        block_index: usize,
+        delta: &str,
+    ) -> Result<(), StoreError> {
+        self.tx(|tx| {
+            let raw: String = tx.query_row(
+                "SELECT blocks FROM messages WHERE id = ?1",
+                [message_id],
+                |row| row.get(0),
+            )?;
+            let mut blocks: Vec<Block> = serde_json::from_str(&raw)?;
+            match blocks.get_mut(block_index) {
+                Some(Block::Text { text }) | Some(Block::Reasoning { text }) => {
+                    text.push_str(delta);
+                }
+                Some(_) => {
+                    return Err(StoreError::Rejected(format!(
+                        "块 {block_index} 不支持增量追加"
+                    )))
+                }
+                None => return Err(StoreError::NotFound(format!("块 {block_index}"))),
+            }
+            tx.execute(
+                "UPDATE messages SET blocks = ?2, updated_at = ?3 WHERE id = ?1",
+                rusqlite::params![message_id, to_json(&blocks)?, now_millis()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// 追加新块，返回下标。
+    pub fn push_block(&self, message_id: &str, block: Block) -> Result<usize, StoreError> {
+        self.tx(|tx| {
+            let raw: String = tx.query_row(
+                "SELECT blocks FROM messages WHERE id = ?1",
+                [message_id],
+                |row| row.get(0),
+            )?;
+            let mut blocks: Vec<Block> = serde_json::from_str(&raw)?;
+            blocks.push(block);
+            let index = blocks.len() - 1;
+            tx.execute(
+                "UPDATE messages SET blocks = ?2, updated_at = ?3 WHERE id = ?1",
+                rusqlite::params![message_id, to_json(&blocks)?, now_millis()],
+            )?;
+            Ok(index)
+        })
+    }
+
+    pub fn set_block(
+        &self,
+        message_id: &str,
+        block_index: usize,
+        block: Block,
+    ) -> Result<(), StoreError> {
+        self.tx(|tx| {
+            let raw: String = tx.query_row(
+                "SELECT blocks FROM messages WHERE id = ?1",
+                [message_id],
+                |row| row.get(0),
+            )?;
+            let mut blocks: Vec<Block> = serde_json::from_str(&raw)?;
+            match blocks.get_mut(block_index) {
+                Some(slot) => *slot = block,
+                None => return Err(StoreError::NotFound(format!("块 {block_index}"))),
+            }
+            tx.execute(
+                "UPDATE messages SET blocks = ?2, updated_at = ?3 WHERE id = ?1",
+                rusqlite::params![message_id, to_json(&blocks)?, now_millis()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// 整体替换块（用户编辑 / Agent 重写整条）。
+    pub fn replace_blocks(
+        &self,
+        message_id: &str,
+        blocks: Vec<Block>,
+        mentions: Vec<String>,
+    ) -> Result<Message, StoreError> {
+        let now = now_millis();
+        self.tx(|tx| {
+            let changed = tx.execute(
+                "UPDATE messages SET blocks = ?2, mentions = ?3, updated_at = ?4, edited_at = ?4 \
+                 WHERE id = ?1",
+                rusqlite::params![message_id, to_json(&blocks)?, to_json(&mentions)?, now],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound(format!("消息 {message_id}")));
+            }
+            Ok(())
+        })?;
+        self.message(message_id)
+            .ok_or_else(|| StoreError::NotFound(format!("消息 {message_id}")))
+    }
+
+    pub fn set_message_state(
+        &self,
+        message_id: &str,
+        state: MessageState,
+    ) -> Result<Message, StoreError> {
+        {
+            let conn = self.conn();
+            let changed = conn.execute(
+                "UPDATE messages SET state = ?2, updated_at = ?3 WHERE id = ?1",
+                rusqlite::params![message_id, state_str(state), now_millis()],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound(format!("消息 {message_id}")));
+            }
+        }
+        self.message(message_id)
+            .ok_or_else(|| StoreError::NotFound(format!("消息 {message_id}")))
+    }
+
+    /// 撤回消息（软删）：清空正文、状态转 `Deleted`、留 `deleted_at`。
+    ///
+    /// 为什么不物理删：客户端可能缓存了旧消息，广播"已撤回"要能对上 id；
+    /// 而且 `seq` 序列不能出现空洞（否则前端补拉会以为丢帧）。
+    pub fn recall_message(&self, message_id: &str) -> Result<Message, StoreError> {
+        let now = now_millis();
+        let notice = to_json(&vec![Block::notice("此消息已被撤回")])?;
+        // 锁必须在读回之前释放：`message()` 会再取同一把锁，Mutex 不可重入。
+        {
+            let conn = self.conn();
+            let changed = conn.execute(
+                "UPDATE messages SET blocks = ?2, state = 'deleted', deleted_at = ?3, \
+                 updated_at = ?3, mentions = '[]' WHERE id = ?1",
+                rusqlite::params![message_id, notice, now],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound(format!("消息 {message_id}")));
+            }
+        }
+        self.message(message_id)
+            .ok_or_else(|| StoreError::NotFound(format!("消息 {message_id}")))
+    }
+
+    // ───────────────── 未读与搜索 ─────────────────
+
+    /// 某成员在某频道的已读水位（没有记录 = 0）。
+    pub fn read_seq(&self, member_id: &str, channel_id: &str) -> u64 {
+        self.query_one(
+            "SELECT seq FROM read_cursors WHERE member_id = ?1 AND channel_id = ?2",
+            rusqlite::params![member_id, channel_id],
+            |row| Ok(row.get::<_, i64>(0)? as u64),
+        )
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+    }
+
+    /// 推进读游标（只前移，不回退）。
+    pub fn advance_read(&self, member_id: &str, channel_id: &str, seq: u64) -> bool {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO read_cursors (member_id, channel_id, seq, updated_at) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(member_id, channel_id) DO UPDATE SET seq = MAX(read_cursors.seq, ?3), \
+             updated_at = ?4",
+            rusqlite::params![member_id, channel_id, seq as i64, now_millis()],
+        )
+        .is_ok()
+    }
+
+    /// 未读条数与"第一条未读的 seq"（前端显示红点 + 跳转定位）。
+    pub fn unread(&self, member_id: &str, channel_id: &str) -> (u64, u64) {
+        let read = self.read_seq(member_id, channel_id);
+        let row = self.query_one(
+            "SELECT COUNT(*), MIN(seq) FROM messages WHERE channel_id = ?1 AND seq > ?2 \
+             AND sender_id != ?3 AND state != 'deleted'",
+            rusqlite::params![channel_id, read as i64, member_id],
+            |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, Option<i64>>(1)?)),
+        );
+        match row.ok().flatten() {
+            Some((count, first)) => (count, first.map(|s| s as u64).unwrap_or(0)),
+            None => (0, 0),
+        }
+    }
+
+    /// 工作区内所有频道的未读汇总（侧栏一次拉完，避免 N+1 次请求）。
+    pub fn unread_summary(&self, workspace_id: &str, member_id: &str) -> Vec<(String, u64)> {
+        self.query_all(
+            "SELECT c.id, COUNT(m.id) FROM channels c \
+             LEFT JOIN read_cursors r ON r.channel_id = c.id AND r.member_id = ?2 \
+             LEFT JOIN messages m ON m.channel_id = c.id AND m.seq > COALESCE(r.seq, 0) \
+                  AND m.sender_id != ?2 AND m.state != 'deleted' \
+             WHERE c.workspace_id = ?1 \
+               AND (c.kind = 'public' OR EXISTS (SELECT 1 FROM channel_members cm \
+                    WHERE cm.channel_id = c.id AND cm.member_id = ?2)) \
+             GROUP BY c.id",
+            rusqlite::params![workspace_id, member_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64)),
+        )
+        .unwrap_or_default()
+    }
+
+    /// 搜索消息。
+    ///
+    /// 只搜调用方可见的频道（`channel_ids` 由调用方用 [`Store::visible_channels`]
+    /// 算出后传入）——把可见性判定留在上层，这里不做第二份真相。
+    pub fn search_messages(
+        &self,
+        channel_ids: &[String],
+        query: &str,
+        limit: usize,
+    ) -> Vec<Message> {
+        if channel_ids.is_empty() {
+            return Vec::new();
+        }
+        let pattern = format!("%{}%", escape_like(query));
+        // 频道 id 用 JSON 数组传入，配合 json_each 展开——避免动态拼 SQL
+        let ids_json = serde_json::to_string(channel_ids).unwrap_or_else(|_| "[]".into());
+        self.query_all(
+            &format!(
+                "SELECT {MESSAGE_COLS} FROM messages \
+                 WHERE channel_id IN (SELECT value FROM json_each(?1)) \
+                   AND state != 'deleted' \
+                   AND blocks LIKE ?2 ESCAPE '\\' \
+                 ORDER BY created_at DESC LIMIT ?3"
+            ),
+            rusqlite::params![ids_json, pattern, limit.clamp(1, 200) as i64],
+            map_message,
+        )
+        .unwrap_or_default()
+    }
+
+    /// 某个成员发出的消息在哪些频道里出现（个人视图）。
+    pub fn messages_by_sender(&self, workspace_id: &str, sender_id: &str, limit: usize) -> Vec<Message> {
+        self.query_all(
+            &format!(
+                "SELECT {MESSAGE_COLS} FROM messages WHERE workspace_id = ?1 AND sender_id = ?2 \
+                 AND state != 'deleted' ORDER BY created_at DESC LIMIT ?3"
+            ),
+            rusqlite::params![workspace_id, sender_id, limit.clamp(1, 200) as i64],
+            map_message,
+        )
+        .unwrap_or_default()
+    }
+}
+
+fn state_str(state: MessageState) -> &'static str {
+    match state {
+        MessageState::Streaming => "streaming",
+        MessageState::Final => "final",
+        MessageState::Cancelled => "cancelled",
+        MessageState::Failed => "failed",
+        MessageState::Deleted => "deleted",
+    }
+}
+
+/// 转义 LIKE 的通配符，避免用户输入的 `%` 变成"匹配一切"。
+fn escape_like(input: &str) -> String {
+    input
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ChannelKind;
+
+    fn setup() -> (Store, String, String, String) {
+        let store = Store::in_memory();
+        let (ws, owner, general) = store
+            .bootstrap_workspace("T", "admin", "pw")
+            .expect("bootstrap");
+        (store, ws.id, owner.id, general.id)
+    }
+
+    #[test]
+    fn seq_is_monotonic_and_messages_ordered() {
+        let (store, ws, owner, channel) = setup();
+        for i in 0..5 {
+            store
+                .insert_message(
+                    &ws,
+                    &channel,
+                    &owner,
+                    vec![Block::text(format!("m{i}"))],
+                    MessageState::Final,
+                    NewMessage::default(),
+                )
+                .unwrap();
+        }
+        let (messages, more) = store.channel_messages(&channel, None, 3);
+        assert_eq!(messages.len(), 3);
+        assert!(more);
+        assert_eq!(messages[2].plain_text(), "m4");
+        assert_eq!(messages[2].seq, 5);
+        let (older, more2) = store.channel_messages(&channel, Some(messages[0].seq), 3);
+        assert_eq!(older.len(), 2);
+        assert!(!more2);
+        assert_eq!(older[0].plain_text(), "m0");
+    }
+
+    #[test]
+    fn delta_and_blocks_roundtrip() {
+        let (store, ws, owner, channel) = setup();
+        let msg = store
+            .insert_message(
+                &ws,
+                &channel,
+                &owner,
+                vec![Block::Text { text: String::new() }],
+                MessageState::Streaming,
+                NewMessage::default(),
+            )
+            .unwrap();
+        store.apply_delta(&msg.id, 0, "你好").unwrap();
+        store.apply_delta(&msg.id, 0, "世界").unwrap();
+        let idx = store
+            .push_block(&msg.id, Block::reasoning("思考"))
+            .unwrap();
+        assert_eq!(idx, 1);
+        let reloaded = store.message(&msg.id).unwrap();
+        assert_eq!(reloaded.blocks[0], Block::Text { text: "你好世界".into() });
+        assert_eq!(reloaded.blocks[1], Block::reasoning("思考"));
+        // reasoning 块同样支持流式追加（Agent 的思考过程就是流式的）
+        store.apply_delta(&msg.id, 1, "中").unwrap();
+        assert_eq!(
+            store.message(&msg.id).unwrap().blocks[1],
+            Block::reasoning("思考中")
+        );
+        // 工具块不支持文本追加：报错而不是静默吞掉
+        store
+            .push_block(
+                &msg.id,
+                Block::Tool {
+                    call_id: "c1".into(),
+                    name: "clock".into(),
+                    input: "x".into(),
+                    output: None,
+                    status: crate::model::ToolStatus::Running,
+                    error: None,
+                },
+            )
+            .unwrap();
+        assert!(store.apply_delta(&msg.id, 2, "x").is_err());
+    }
+
+    #[test]
+    fn unread_counts_exclude_own_messages() {
+        let (store, ws, owner, channel) = setup();
+        let bob = crate::model::Member::new_human("bob", "Bob").in_workspace(&ws);
+        store.add_member(&bob).unwrap();
+        store
+            .insert_message(&ws, &channel, &owner, vec![Block::text("a")], MessageState::Final, NewMessage::default())
+            .unwrap();
+        store
+            .insert_message(&ws, &channel, &owner, vec![Block::text("b")], MessageState::Final, NewMessage::default())
+            .unwrap();
+        store
+            .insert_message(&ws, &channel, &bob.id, vec![Block::text("我自己的")], MessageState::Final, NewMessage::default())
+            .unwrap();
+        let (count, first) = store.unread(&bob.id, &channel);
+        assert_eq!(count, 2, "只算别人的消息");
+        assert_eq!(first, 1);
+        // 推进到第二条后剩 0
+        store.advance_read(&bob.id, &channel, 2);
+        assert_eq!(store.unread(&bob.id, &channel).0, 0);
+        // 游标不回退
+        store.advance_read(&bob.id, &channel, 1);
+        assert_eq!(store.read_seq(&bob.id, &channel), 2);
+    }
+
+    #[test]
+    fn search_respects_channel_scope_and_escapes_wildcards() {
+        let (store, ws, owner, general) = setup();
+        let private = store
+            .create_channel(&ws, "secret", ChannelKind::Private, vec![owner.clone()])
+            .unwrap();
+        store
+            .insert_message(&ws, &general, &owner, vec![Block::text("部署文档在这里")], MessageState::Final, NewMessage::default())
+            .unwrap();
+        store
+            .insert_message(&ws, &private.id, &owner, vec![Block::text("部署密钥在这里")], MessageState::Final, NewMessage::default())
+            .unwrap();
+
+        let only_general = store.search_messages(&[general.clone()], "部署", 10);
+        assert_eq!(only_general.len(), 1);
+        assert!(only_general[0].plain_text().contains("文档"));
+
+        let both = store.search_messages(&[general.clone(), private.id.clone()], "部署", 10);
+        assert_eq!(both.len(), 2);
+
+        // % 不应变成通配符
+        assert!(store.search_messages(&[general], "%", 10).is_empty());
+    }
+
+    #[test]
+    fn recall_keeps_seq_and_hides_content() {
+        let (store, ws, owner, channel) = setup();
+        let msg = store
+            .insert_message(&ws, &channel, &owner, vec![Block::text("机密")], MessageState::Final, NewMessage::default())
+            .unwrap();
+        let recalled = store.recall_message(&msg.id).unwrap();
+        assert_eq!(recalled.state, MessageState::Deleted);
+        assert!(recalled.deleted_at.is_some());
+        assert!(!recalled.plain_text().contains("机密"), "正文必须清空");
+        assert_eq!(recalled.seq, msg.seq, "seq 不能变，否则补拉会以为丢帧");
+    }
+
+    #[test]
+    fn client_msg_id_is_idempotent_lookup() {
+        let (store, ws, owner, channel) = setup();
+        let mut extra = NewMessage::default();
+        extra.meta.client_msg_id = Some("local-1".into());
+        let msg = store
+            .insert_message(&ws, &channel, &owner, vec![Block::text("hi")], MessageState::Final, extra)
+            .unwrap();
+        let found = store.message_by_client_id(&channel, "local-1").unwrap();
+        assert_eq!(found.id, msg.id);
+    }
+}

@@ -53,6 +53,30 @@ pub enum ClientFrame {
     Edit { message_id: Id, blocks: Vec<Block> },
     /// 取消一条正在流式生成的消息（仅发送者或被 @ 的 Agent 可取消）。
     Cancel { message_id: Id },
+    /// 撤回自己发的消息（M1）。
+    Recall { message_id: Id },
+    /// 拉取更早的消息（重连补拉 / 向上翻页）。
+    LoadMore {
+        channel_id: Id,
+        before_seq: u64,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// 发起通话（M4）。
+    CallStart {
+        channel_id: Id,
+        /// `audio` | `video`
+        kind: String,
+    },
+    /// 应答通话（被叫方）。
+    CallAccept { call_id: Id },
+    /// 转发 WebRTC 信令（SDP / ICE）。
+    CallSignal {
+        call_id: Id,
+        payload: serde_json::Value,
+    },
+    /// 结束通话。
+    CallEnd { call_id: Id },
     /// 正在输入（客户端节流到 3s 一次）。
     Typing { channel_id: Id },
     /// 标记已读（更新读游标）。
@@ -106,6 +130,14 @@ pub enum ServerFrame {
     ChannelChanged {
         channel: Channel,
     },
+    /// 成员资料变化（改名 / 头衔 / 角色 / 禁用 / 头像）。
+    MemberChanged {
+        member: Member,
+    },
+    /// 成员被移出工作区（前端据此把该成员从列表移除）。
+    MemberRemoved {
+        member_id: Id,
+    },
     Typing {
         channel_id: Id,
         member_id: Id,
@@ -122,11 +154,87 @@ pub enum ServerFrame {
         /// 是否还有更早的消息（前端据此显示"加载更早"）。
         has_more: bool,
     },
+    /// 有人请求了一次需要审批的工具调用（M2）。前端渲染成审批卡片。
+    ApprovalRequested {
+        approval: ApprovalView,
+    },
+    /// 审批已被决定（M2）。
+    ApprovalDecided {
+        approval: ApprovalView,
+    },
+    /// 未读汇总（M1）：进工作区/收到新消息后由服务端推送，前端不必轮询。
+    UnreadSummary {
+        counts: Vec<UnreadCount>,
+    },
+    /// 通话状态变化（M4）。
+    CallState {
+        call: CallView,
+    },
+    /// 通话信令：SDP offer/answer 与 ICE candidate 原样转发（M4）。
+    ///
+    /// 服务端**不解析** `payload`——它是 WebRTC 的不透明协商数据，
+    /// 掺和进去只会让协议跟着 WebRTC 版本走。
+    CallSignal {
+        call_id: Id,
+        from: Id,
+        payload: serde_json::Value,
+    },
     Error {
         code: String,
         message: String,
     },
     Pong,
+}
+
+/// 审批的对外视图（不含内部 task_id 细节）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalView {
+    pub id: Id,
+    pub channel_id: Id,
+    pub message_id: Option<Id>,
+    pub agent_id: Id,
+    pub tool_name: String,
+    pub tool_input: String,
+    /// Agent 侧的工具调用 id：前端靠它把审批卡片和消息里的工具块对上。
+    pub call_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// `pending` | `approved` | `rejected` | `expired`
+    pub status: String,
+    pub requested_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// 未读条数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadCount {
+    pub channel_id: Id,
+    pub count: u64,
+    /// 第一条未读的 seq（0 = 无未读）。
+    pub first_seq: u64,
+}
+
+/// 通话的对外视图。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallView {
+    pub id: Id,
+    pub channel_id: Id,
+    pub initiator_id: Id,
+    /// `audio` | `video`
+    pub kind: String,
+    /// `ringing` | `active` | `ended`
+    pub state: String,
+    pub started_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<i64>,
+    /// 已加入的成员（信令层不管理媒体，只记录谁应答了）。
+    #[serde(default)]
+    pub participants: Vec<Id>,
 }
 
 impl ServerFrame {
@@ -177,6 +285,20 @@ pub enum AgentInbound {
     End { task_id: String },
     /// 任务失败（消息转为 `Failed`，`error` 写入末尾 Notice 块）。
     Fail { task_id: String, error: String },
+    /// 请求人工审批一次工具调用（M2）。
+    ///
+    /// 服务端会把这次请求落库并广播给频道成员；Agent 之后要么等到
+    /// `ApprovalDecision`（已批准/拒绝），要么收到 `Cancel`。
+    /// **Agent 不该在批准前执行该工具**——协议层无法强制，所以文档里写明。
+    RequestApproval {
+        task_id: String,
+        /// 与 `set_block` 里 tool 块的 `call_id` 对应。
+        call_id: String,
+        tool_name: String,
+        tool_input: String,
+        #[serde(default)]
+        reason: Option<String>,
+    },
     /// 主动发言（不需要任务；`proactive` 能力或 DM 场景）。
     SendMessage {
         channel_id: Id,
@@ -202,6 +324,17 @@ pub enum AgentOutbound {
     Task { task: AgentTask },
     /// 取消任务（用户点了停止，或消息被删）。
     Cancel { task_id: String },
+    /// 审批结果（M2）：`approved = false` 时 Agent 必须跳过该工具调用。
+    ApprovalDecision {
+        task_id: String,
+        call_id: String,
+        approved: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        /// 决策人（用于 Agent 在回复里写"经 X 批准"）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decided_by: Option<String>,
+    },
     /// 订阅频道里的新消息（仅 `proactive` Agent 会收到）。
     Message { message: Message },
     Error {
@@ -228,6 +361,14 @@ pub struct AgentTask {
     pub trigger: Trigger,
     /// 上下文（最近若干条消息，升序，含触发消息本身）。
     pub history: Vec<Message>,
+    /// 线程上下文：触发消息若在某线程里，这里是该线程的全部消息（升序）。
+    /// 空 = 触发消息不在线程中。
+    #[serde(default)]
+    pub thread: Vec<Message>,
+    /// 这是该 Agent 在本频道的第几轮（0 = 首次）。用于让 Agent 保持立场一致，
+    /// 也便于服务端做"同一任务重派"的去重判断。
+    #[serde(default)]
+    pub turn_index: i32,
     /// 服务端汇总给 Agent 的指令文本（含 @ 提及与引用内容）。
     pub instruction: String,
 }
@@ -259,6 +400,11 @@ pub enum TriggerKind {
 pub struct LoginRequest {
     pub username: String,
     pub password: String,
+    /// 指定进入哪个工作区；缺省 = 该账号的第一个工作区。
+    /// 同一用户名可能存在于多个工作区（各自独立身份），所以登录是
+    /// "验证密码 + 选身份"两步合一。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -4,6 +4,7 @@
 //! 注册、重连、心跳与 `begin/delta/end` 的时序。
 //!
 //! ```no_run
+//! use std::time::Duration;
 //! use echoteam_agent_sdk::{run_agent, TaskContext};
 //!
 //! # async fn demo() -> anyhow::Result<()> {
@@ -25,7 +26,7 @@
 //!   长循环里自己检查；SDK 不会强制 abort 你的 future（那会丢掉清理逻辑）。
 //! - **重连在 SDK 里**：常驻 Agent 不该因为服务端重启就退出。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -34,13 +35,24 @@ use std::time::Duration;
 use echoteam_domain::model::{Block, Member, Message, ToolStatus};
 use echoteam_domain::protocol::{AgentInbound, AgentOutbound, AgentTask};
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 /// 出站帧队列（多个任务并发时共用一个 sink）。
 type Outbox = mpsc::UnboundedSender<AgentInbound>;
 /// 被取消的任务集合。
 type Cancelled = Arc<Mutex<HashSet<String>>>;
+/// 等待中的审批：`call_id -> 回传通道`。
+type PendingApprovals = Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalOutcome>>>>;
+
+/// 审批结果。
+#[derive(Debug, Clone)]
+pub struct ApprovalOutcome {
+    pub approved: bool,
+    pub note: Option<String>,
+    /// 决策人显示名（Agent 可以在回复里写"经 X 批准"）。
+    pub decided_by: Option<String>,
+}
 
 /// 一次任务的处理上下文。
 ///
@@ -54,6 +66,8 @@ pub struct TaskContext {
     /// 已发出的块数（`begin` 时设定，`push_block` 自增），用于返回真实下标
     /// 而不是让调用方自己数——数错就会把工具状态写到别的块上。
     blocks: Arc<AtomicUsize>,
+    /// 等待中的审批回调（`call_id` 索引）。
+    approvals: PendingApprovals,
 }
 
 /// Agent 自身的标识信息（注册成功后才有）。
@@ -236,6 +250,50 @@ impl TaskContext {
         Ok(())
     }
 
+    /// 请求人工审批一次工具调用，并**阻塞等待**结果。
+    ///
+    /// 这是 M2 的核心交互：Agent 想在真实环境里执行有副作用的动作（删文件、
+    /// 发请求、改仓库），必须先拿到人的同意。调用方应该在 `tool_start` 之后、
+    /// 真正执行之前调用它。
+    ///
+    /// 返回 `Err` 表示连接断了（不是"被拒绝"——拒绝是 `Ok(approved=false)`）。
+    pub async fn request_approval(
+        &self,
+        call_id: &str,
+        tool_name: &str,
+        tool_input: &str,
+        reason: Option<String>,
+    ) -> anyhow::Result<ApprovalOutcome> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut map = self.approvals.lock().await;
+            map.insert(call_id.to_string(), tx);
+        }
+        self.send(AgentInbound::RequestApproval {
+            task_id: self.task.task_id.clone(),
+            call_id: call_id.to_string(),
+            tool_name: tool_name.to_string(),
+            tool_input: tool_input.to_string(),
+            reason,
+        })?;
+        // 取消优先：用户点了停止就不必再等审批
+        tokio::select! {
+            outcome = rx => outcome.map_err(|_| anyhow::anyhow!("审批通道已关闭")),
+            _ = wait_cancelled(&self.cancelled, &self.task.task_id) => {
+                Ok(ApprovalOutcome {
+                    approved: false,
+                    note: Some("任务已取消".to_string()),
+                    decided_by: None,
+                })
+            }
+        }
+    }
+
+    /// 清理某个 call 的等待槽（`request_approval` 超时或放弃时调用）。
+    pub async fn forget_approval(&self, call_id: &str) {
+        self.approvals.lock().await.remove(call_id);
+    }
+
     /// 主动发一条完整消息（不依赖任务，常用于主动式 Agent 或 DM 补一句）。
     pub fn send_message(&self, channel_id: &str, blocks: Vec<Block>) -> anyhow::Result<()> {
         self.send(AgentInbound::SendMessage {
@@ -286,6 +344,16 @@ where
     }
 }
 
+/// 等到某个任务被取消（用于与审批等待做 `select!`）。
+async fn wait_cancelled(cancelled: &Cancelled, task_id: &str) {
+    loop {
+        if cancelled.lock().await.contains(task_id) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 async fn session<F, Fut>(url: &str, token: &str, handler: Arc<F>) -> anyhow::Result<()>
 where
     F: Fn(TaskContext) -> Fut + Send + Sync + 'static,
@@ -301,6 +369,7 @@ where
     })?;
 
     let cancelled: Cancelled = Arc::new(Mutex::new(HashSet::new()));
+    let approvals: PendingApprovals = Arc::new(Mutex::new(HashMap::new()));
     let mut agent_info: Option<AgentInfo> = None;
 
     loop {
@@ -335,6 +404,7 @@ where
                                     cancelled: cancelled.clone(),
                                     agent: info,
                                     blocks: Arc::new(AtomicUsize::new(0)),
+                                    approvals: approvals.clone(),
                                 };
                                 let handler = handler.clone();
                                 tokio::spawn(async move {
@@ -346,6 +416,16 @@ where
                             Ok(AgentOutbound::Cancel { task_id }) => {
                                 tracing::info!(%task_id, "收到取消");
                                 cancelled.lock().await.insert(task_id);
+                            }
+                            Ok(AgentOutbound::ApprovalDecision { call_id, approved, note, decided_by, .. }) => {
+                                tracing::info!(%call_id, approved, "收到审批结果");
+                                let sender = approvals.lock().await.remove(&call_id);
+                                if let Some(tx) = sender {
+                                    // 接收端可能已经放弃等待（取消/超时），忽略发送失败
+                                    let _ = tx.send(ApprovalOutcome { approved, note, decided_by });
+                                } else {
+                                    tracing::warn!(%call_id, "审批结果找不到等待者（可能已取消）");
+                                }
                             }
                             Ok(AgentOutbound::Message { message }) => {
                                 tracing::debug!(id = %message.id, "旁听消息");

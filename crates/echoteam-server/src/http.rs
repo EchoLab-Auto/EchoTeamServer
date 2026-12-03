@@ -1,30 +1,27 @@
-//! HTTP API：登录、引导数据、频道、消息、成员、Agent 管理。
+//! HTTP API 骨架：路由表、鉴权提取器、统一错误形状、账号与工作区端点。
 //!
-//! 约定：
-//! - 除 `/api/health`、`/api/server`、`/api/auth/login` 外全部要 Bearer 令牌；
-//! - 失败一律返回 `{"code": "...", "message": "..."}` + 合适的状态码，
-//!   前端只需处理一种错误形状；
+//! 约定（全项目一致）：
+//!
+//! - 除 `/api/health`、`/api/server`、`/api/auth/login` 外全部要
+//!   `Authorization: Bearer <token>`；
+//! - 失败一律返回 `{"code": "...", "message": "..."}` + 合适的状态码；
 //! - 写操作成功返回**落库后**的实体（含服务端生成的 id/seq），前端不做本地
-//!   猜测——乐观更新只用于显示，权威值以响应为准。
+//!   猜测——乐观更新只用于显示，权威值以响应为准；
+//! - **每个 handler 都过 `permissions`**，没有例外。
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::{request::Parts, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use echoteam_domain::auth::verify_password;
-use echoteam_domain::model::{
-    AgentCapabilities, AgentProfile, AgentTool, Channel, ChannelKind, Id, Member, MemberKind,
-    Message, MessageMeta, MessageState, Presence,
-};
+use echoteam_domain::model::{Member, Role, Workspace};
 use echoteam_domain::protocol::{
-    ApiError, BootstrapResponse, CreateChannelRequest, LoginRequest, LoginResponse,
-    MessagesResponse, PostMessageRequest, ServerFrame,
+    ApiError, BootstrapResponse, LoginRequest, LoginResponse, ServerInfo,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::bootstrap::mint_agent_credential;
-use crate::dispatch;
+use crate::permissions::{self, Capability};
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
@@ -32,18 +29,21 @@ pub fn router() -> Router<AppState> {
         .route("/api/health", get(health))
         .route("/api/server", get(server_info))
         .route("/api/auth/login", post(login))
+        .route("/api/auth/switch", post(switch_workspace))
         .route("/api/bootstrap", get(bootstrap))
-        .route("/api/members", get(list_members))
-        .route("/api/agents", get(list_agents).post(create_agent))
-        .route("/api/channels", get(list_channels).post(create_channel))
-        .route("/api/channels/{id}/messages", get(list_messages).post(post_message))
+        .route("/api/me", get(me).patch(update_me))
+        .route("/api/me/password", post(change_password))
+        .route("/api/workspaces", get(list_workspaces).post(create_workspace))
+        .merge(crate::http_channels::router())
+        .merge(crate::http_media::router())
+        .merge(crate::http_admin::router())
 }
 
 // ─────────────────────────── 错误形状 ───────────────────────────
 
 pub struct ApiFailure {
-    status: StatusCode,
-    error: ApiError,
+    pub status: StatusCode,
+    pub error: ApiError,
 }
 
 impl ApiFailure {
@@ -70,6 +70,13 @@ impl ApiFailure {
         Self::new(StatusCode::FORBIDDEN, "forbidden", message)
     }
 
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, "conflict", message)
+    }
+
+    pub fn payload_too_large(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", message)
+    }
 }
 
 impl IntoResponse for ApiFailure {
@@ -84,17 +91,35 @@ impl From<echoteam_domain::StoreError> for ApiFailure {
         match value {
             StoreError::NotFound(what) => ApiFailure::not_found(format!("{what} 不存在")),
             StoreError::Rejected(why) => ApiFailure::bad_request(why),
+            StoreError::Conflict(why) => ApiFailure::conflict(why),
             StoreError::Io(e) => ApiFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "io", e),
             StoreError::Parse(e) => ApiFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "parse", e),
         }
     }
 }
 
+impl From<permissions::Denied> for ApiFailure {
+    fn from(value: permissions::Denied) -> Self {
+        let status = match value.code {
+            "unauthorized" | "account_disabled" => StatusCode::UNAUTHORIZED,
+            "not_found" => StatusCode::NOT_FOUND,
+            _ => StatusCode::FORBIDDEN,
+        };
+        ApiFailure::new(status, value.code, value.message)
+    }
+}
+
+/// `permissions::check` 返回的 `(u16, Denied)` 转成 HTTP 错误。
+pub fn denied_to_failure(code: u16, denied: permissions::Denied) -> ApiFailure {
+    let status = StatusCode::from_u16(code).unwrap_or(StatusCode::FORBIDDEN);
+    ApiFailure::new(status, denied.code, denied.message)
+}
+
 // ─────────────────────────── 鉴权提取器 ───────────────────────────
 
 /// 已鉴权成员。处理函数里拿它即可，不必自己解析头。
 pub struct Authed {
-    pub member_id: String,
+    pub member: Member,
 }
 
 impl axum::extract::FromRequestParts<AppState> for Authed {
@@ -108,25 +133,33 @@ impl axum::extract::FromRequestParts<AppState> for Authed {
             .headers
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok());
+        // 下载链接走 <a href>，浏览器没法带自定义头，所以也接受 ?token=
+        let query_token = parts.uri.query().and_then(|q| {
+            q.split('&')
+                .find_map(|kv| kv.strip_prefix("token=").map(str::to_string))
+        });
         let token = header
-            .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+            .and_then(|v| {
+                v.strip_prefix("Bearer ")
+                    .or_else(|| v.strip_prefix("bearer "))
+            })
             .map(str::trim)
             .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .or(query_token)
             .ok_or_else(|| ApiFailure::unauthorized("缺少 Authorization: Bearer 令牌"))?;
         let claims = state
             .auth
-            .verify(token)
+            .verify(&token)
             .map_err(|e| ApiFailure::unauthorized(e.to_string()))?;
-        // 成员必须仍然存在（被删号后旧令牌立即失效）
-        let exists = state
+        let member = state
             .store
-            .read(|doc| doc.member(&claims.member_id).is_some());
-        if !exists {
-            return Err(ApiFailure::unauthorized("成员不存在或已被删除"));
+            .member(&claims.member_id)
+            .ok_or_else(|| ApiFailure::unauthorized("成员不存在或已被移除"))?;
+        if member.disabled {
+            return Err(ApiFailure::unauthorized("该账号已被停用"));
         }
-        Ok(Authed {
-            member_id: claims.member_id,
-        })
+        Ok(Authed { member })
     }
 }
 
@@ -139,6 +172,10 @@ struct HealthResponse {
     agents: usize,
     tasks: usize,
     protocol_version: u32,
+    /// 数据库可用性（SQLite `SELECT 1`）。
+    db: bool,
+    /// 库文件字节数（内存库为 0）。
+    db_bytes: u64,
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -149,50 +186,139 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         agents: stats.agents,
         tasks: stats.tasks,
         protocol_version: state.server.protocol_version,
+        db: state.store.ping(),
+        db_bytes: state.store.size_bytes(),
     })
 }
 
-async fn server_info(State(state): State<AppState>) -> Json<echoteam_domain::protocol::ServerInfo> {
+async fn server_info(State(state): State<AppState>) -> Json<ServerInfo> {
     Json((*state.server).clone())
 }
 
 // ─────────────────────────── 登录 ───────────────────────────
 
+/// 登录响应扩展：多工作区时返回可进入的成员身份列表。
+#[derive(Serialize)]
+struct LoginExtResponse {
+    #[serde(flatten)]
+    base: LoginResponse,
+    /// 该用户名可进入的所有工作区（含当前这个）。
+    workspaces: Vec<WorkspaceMembership>,
+}
+
+#[derive(Serialize)]
+struct WorkspaceMembership {
+    workspace: Workspace,
+    member_id: String,
+    role: Role,
+}
+
 async fn login(
     State(state): State<AppState>,
     Json(req): Json<LoginRequest>,
-) -> Result<Json<LoginResponse>, ApiFailure> {
-    let found = state.store.read(|doc| {
-        let member = doc.member_by_username(&req.username)?.clone();
-        let cred = doc
-            .credentials
+) -> Result<Json<LoginExtResponse>, ApiFailure> {
+    // 同一用户名可能存在于多个工作区；逐个试密码（都用同一套密码材料时都通过）
+    let mut candidates: Vec<(Member, Workspace)> = Vec::new();
+    for ws in state.store.workspaces() {
+        if let Some(m) = state.store.member_by_username(&ws.id, &req.username) {
+            candidates.push((m, ws));
+        }
+    }
+    if candidates.is_empty() {
+        state.store.audit(None, None, echoteam_domain::store::action::LOGIN_FAILED, None, Some(serde_json::json!({"username": req.username})));
+        return Err(ApiFailure::unauthorized("用户名或密码错误"));
+    }
+
+    let prefer = req.workspace_id.clone();
+    let mut verified: Vec<(Member, Workspace)> = Vec::new();
+    for (member, ws) in candidates {
+        if member.is_agent() {
+            continue;
+        }
+        let Some(cred) = state.store.credential(&member.id) else {
+            continue;
+        };
+        if !verify_password(&req.password, &cred.salt, &cred.hash, cred.iterations) {
+            continue;
+        }
+        if member.disabled {
+            return Err(ApiFailure::forbidden("该账号已被停用"));
+        }
+        verified.push((member, ws));
+    }
+    if verified.is_empty() {
+        state.store.audit(None, None, echoteam_domain::store::action::LOGIN_FAILED, None, Some(serde_json::json!({"username": req.username})));
+        return Err(ApiFailure::unauthorized("用户名或密码错误"));
+    }
+
+    // 选定工作区：优先请求里指定的，否则第一个。
+    // 注意用下标而不是 `swap_remove`：`workspaces` 必须列出**全部**身份
+    // （含当前这个），否则前端的工作区切换器看不到自己在哪。
+    let index = match &prefer {
+        Some(id) => verified
             .iter()
-            .find(|c| c.member_id == member.id)?
-            .clone();
-        Some((member, cred))
-    });
-    let Some((member, cred)) = found else {
-        return Err(ApiFailure::unauthorized("用户名或密码错误"));
+            .position(|(_, ws)| &ws.id == id)
+            .ok_or_else(|| ApiFailure::forbidden("该账号不属于指定的工作区"))?,
+        None => 0,
     };
-    if !verify_password(&req.password, &cred.salt, &cred.hash, cred.iterations) {
-        return Err(ApiFailure::unauthorized("用户名或密码错误"));
-    }
-    if member.is_agent() {
-        return Err(ApiFailure::forbidden(
-            "Agent 成员不能使用密码登录，请通过 Agent 网关连接",
-        ));
-    }
+    let (member, workspace) = verified[index].clone();
+    let memberships: Vec<WorkspaceMembership> = verified
+        .iter()
+        .map(|(m, ws)| WorkspaceMembership {
+            workspace: ws.clone(),
+            member_id: m.id.clone(),
+            role: m.role,
+        })
+        .collect();
+
     let (token, expires_at) = state.auth.issue(&member.id);
-    dispatch::mark_presence(&state, &member.id, Presence::Online);
-    let me = state
+    crate::dispatch::mark_presence(&state, &member.id, echoteam_domain::model::Presence::Online);
+    state.store.mark_login(&member.id);
+    state.store.audit(
+        Some(&workspace.id),
+        Some(&member.id),
+        echoteam_domain::store::action::LOGIN,
+        None,
+        Some(serde_json::json!({"username": member.username})),
+    );
+    tracing::info!(member = %member.username, workspace = %workspace.name, "登录成功");
+
+    Ok(Json(LoginExtResponse {
+        base: LoginResponse {
+            token,
+            expires_at,
+            me: member.clone(),
+        },
+        workspaces: memberships,
+    }))
+}
+
+/// 切换工作区：用当前的密码材料重新签发另一个工作区的令牌。
+///
+/// 为什么不用"换 token 列表"：令牌是自包含的，一个令牌只对应一个成员身份。
+/// 多工作区意味着多个身份，切换 = 换身份 = 换令牌。
+#[derive(Deserialize)]
+struct SwitchRequest {
+    workspace_id: String,
+}
+
+async fn switch_workspace(
+    State(state): State<AppState>,
+    Authed { member }: Authed,
+    Json(req): Json<SwitchRequest>,
+) -> Result<Json<LoginResponse>, ApiFailure> {
+    let target = state
         .store
-        .read(|doc| doc.member(&member.id).cloned())
-        .unwrap_or(member);
-    tracing::info!(member = %me.username, "登录成功");
+        .member_by_username(&req.workspace_id, &member.username)
+        .ok_or_else(|| ApiFailure::forbidden("你在该工作区没有身份"))?;
+    if target.disabled {
+        return Err(ApiFailure::forbidden("该账号已被停用"));
+    }
+    let (token, expires_at) = state.auth.issue(&target.id);
     Ok(Json(LoginResponse {
         token,
         expires_at,
-        me,
+        me: target,
     }))
 }
 
@@ -200,284 +326,226 @@ async fn login(
 
 async fn bootstrap(
     State(state): State<AppState>,
-    Authed { member_id }: Authed,
+    Authed { member }: Authed,
 ) -> Result<Json<BootstrapResponse>, ApiFailure> {
-    let data = state.store.read(|doc| {
-        let me = doc.member(&member_id).cloned();
-        let workspace = doc.workspace.clone();
-        (me, workspace)
-    });
-    let (Some(me), Some(workspace)) = data else {
-        return Err(ApiFailure::not_found("工作区尚未初始化"));
-    };
-    let (channels, members) = state.store.read(|doc| {
-        (
-            doc.visible_channels(&member_id),
-            doc.members.clone(),
-        )
-    });
+    let workspace = state
+        .store
+        .workspace(&member.workspace_id)
+        .ok_or_else(|| ApiFailure::not_found("工作区不存在"))?;
+    let channels = state.store.visible_channels(&member.workspace_id, &member.id);
+    let members = state.store.members_of(&member.workspace_id, true);
     Ok(Json(BootstrapResponse {
         workspace,
-        me,
+        me: member,
         channels,
         members,
         server: (*state.server).clone(),
     }))
 }
 
-async fn list_members(
-    State(state): State<AppState>,
-    Authed { .. }: Authed,
-) -> Json<Vec<Member>> {
-    Json(state.store.read(|doc| doc.members.clone()))
+// ─────────────────────────── 我 ───────────────────────────
+
+async fn me(Authed { member }: Authed) -> Json<Member> {
+    Json(member)
 }
 
-async fn list_channels(
-    State(state): State<AppState>,
-    Authed { member_id }: Authed,
-) -> Json<Vec<Channel>> {
-    Json(state.store.read(|doc| doc.visible_channels(&member_id)))
-}
-
-// ─────────────────────────── 频道 ───────────────────────────
-
-async fn create_channel(
-    State(state): State<AppState>,
-    Authed { member_id }: Authed,
-    Json(req): Json<CreateChannelRequest>,
-) -> Result<Json<Channel>, ApiFailure> {
-    let name = req.name.trim().to_string();
-    if name.is_empty() && req.kind != ChannelKind::Dm {
-        return Err(ApiFailure::bad_request("频道名不能为空"));
-    }
-    let mut member_ids = req.member_ids.clone();
-    if !member_ids.contains(&member_id) {
-        member_ids.push(member_id.clone());
-    }
-    if req.kind == ChannelKind::Dm && member_ids.len() != 2 {
-        return Err(ApiFailure::bad_request("单聊必须恰好两位成员"));
-    }
-    // 单聊去重：两人已有 DM 时直接返回旧频道
-    if req.kind == ChannelKind::Dm {
-        let existing = state.store.read(|doc| {
-            doc.channels
-                .iter()
-                .find(|c| {
-                    c.kind == ChannelKind::Dm
-                        && member_ids.len() == 2
-                        && member_ids.iter().all(|m| c.has_member(m))
-                })
-                .cloned()
-        });
-        if let Some(ch) = existing {
-            return Ok(Json(ch));
-        }
-    }
-    // 成员必须存在
-    for id in &member_ids {
-        if state.store.read(|doc| doc.member(id).is_none()) {
-            return Err(ApiFailure::bad_request(format!("成员 {id} 不存在")));
-        }
-    }
-    let display_name = if req.kind == ChannelKind::Dm && name.is_empty() {
-        dm_name(&state, &member_id, &member_ids)
-    } else {
-        name
-    };
-    let channel = state
-        .store
-        .mutate(|doc| doc.create_channel(&display_name, req.kind, member_ids))?;
-    if !req.topic.is_empty() {
-        let mut ch = channel.clone();
-        ch.topic = req.topic;
-        state.store.mutate(|doc| {
-            if let Some(slot) = doc.channel_mut(&ch.id) {
-                *slot = ch.clone();
-            }
-            Ok(())
-        })?;
-        state
-            .hub
-            .broadcast(&ServerFrame::ChannelChanged { channel: ch.clone() });
-        return Ok(Json(ch));
-    }
-    state
-        .hub
-        .broadcast(&ServerFrame::ChannelChanged { channel: channel.clone() });
-    Ok(Json(channel))
-}
-
-fn dm_name(state: &AppState, me: &str, members: &[Id]) -> String {
-    state.store.read(|doc| {
-        let other = members.iter().find(|m| m.as_str() != me);
-        match other.and_then(|id| doc.member(id)) {
-            Some(m) => m.display_name.clone(),
-            None => "单聊".to_string(),
-        }
-    })
-}
-
-// ─────────────────────────── 消息 ───────────────────────────
-
-#[derive(Debug, Deserialize)]
-struct MessagesQuery {
-    #[serde(default)]
-    before_seq: Option<u64>,
-    #[serde(default)]
-    limit: Option<usize>,
-}
-
-async fn list_messages(
-    State(state): State<AppState>,
-    Authed { member_id }: Authed,
-    Path(channel_id): Path<String>,
-    Query(q): Query<MessagesQuery>,
-) -> Result<Json<MessagesResponse>, ApiFailure> {
-    let visible = state.store.read(|doc| {
-        doc.visible_channels(&member_id)
-            .iter()
-            .any(|c| c.id == channel_id)
-    });
-    if !visible {
-        return Err(ApiFailure::not_found("频道不存在或无权访问"));
-    }
-    let (messages, has_more) = state.store.read(|doc| {
-        doc.channel_messages(&channel_id, q.before_seq, q.limit.unwrap_or(50))
-    });
-    Ok(Json(MessagesResponse {
-        channel_id,
-        messages,
-        has_more,
-    }))
-}
-
-async fn post_message(
-    State(state): State<AppState>,
-    Authed { member_id }: Authed,
-    Path(channel_id): Path<String>,
-    Json(req): Json<PostMessageRequest>,
-) -> Result<Json<Message>, ApiFailure> {
-    if !dispatch::can_post(&state, &member_id, &channel_id) {
-        return Err(ApiFailure::forbidden("无权在该频道发言"));
-    }
-    let blocks = dispatch::blocks_from_input(req.blocks, req.text);
-    if blocks.is_empty() {
-        return Err(ApiFailure::bad_request("消息内容为空"));
-    }
-    let meta = MessageMeta {
-        client_msg_id: req.client_msg_id,
-        ..Default::default()
-    };
-    let message = state.store.mutate(|doc| {
-        doc.push_message(
-            &channel_id,
-            &member_id,
-            blocks,
-            MessageState::Final,
-            req.reply_to,
-            meta,
-        )
-    })?;
-    dispatch::announce_message(&state, &message);
-    let channel = state.store.read(|doc| doc.channel(&channel_id).cloned());
-    if let Some(ch) = channel {
-        dispatch::wake_agents(&state, &ch, &message);
-    }
-    Ok(Json(message))
-}
-
-// ─────────────────────────── Agent 管理 ───────────────────────────
-
-#[derive(Debug, Deserialize)]
-struct CreateAgentRequest {
-    username: String,
+#[derive(Deserialize)]
+struct UpdateMeRequest {
     #[serde(default)]
     display_name: Option<String>,
     #[serde(default)]
-    description: String,
+    title: Option<String>,
     #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    capabilities: Option<AgentCapabilities>,
-    #[serde(default)]
-    tools: Option<Vec<AgentTool>>,
+    avatar: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
-struct CreateAgentResponse {
-    me: Member,
-    /// 明文令牌，只在创建时返回一次。
-    token: String,
-}
-
-async fn create_agent(
+async fn update_me(
     State(state): State<AppState>,
-    Authed { member_id }: Authed,
-    Json(req): Json<CreateAgentRequest>,
-) -> Result<Json<CreateAgentResponse>, ApiFailure> {
-    let is_owner = state.store.read(|doc| {
-        doc.workspace
-            .as_ref()
-            .map(|w| w.owner_id == member_id)
-            .unwrap_or(false)
+    Authed { member }: Authed,
+    Json(req): Json<UpdateMeRequest>,
+) -> Result<Json<Member>, ApiFailure> {
+    let mut updated = member.clone();
+    if let Some(name) = req.display_name {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 64 {
+            return Err(ApiFailure::bad_request("显示名需为 1–64 个字符"));
+        }
+        updated.display_name = trimmed.to_string();
+    }
+    if let Some(title) = req.title {
+        updated.title = if title.trim().is_empty() {
+            None
+        } else {
+            Some(title.trim().to_string())
+        };
+    }
+    if let Some(avatar) = req.avatar {
+        updated.avatar = if avatar.trim().is_empty() {
+            None
+        } else {
+            Some(avatar)
+        };
+    }
+    state.store.update_member(&updated)?;
+    state.store.audit(
+        Some(&member.workspace_id),
+        Some(&member.id),
+        echoteam_domain::store::action::MEMBER_UPDATE,
+        Some(("member", &member.id)),
+        Some(serde_json::json!({"self": true})),
+    );
+    let fresh = state
+        .store
+        .member(&member.id)
+        .ok_or_else(|| ApiFailure::not_found("成员不存在"))?;
+    state.hub.broadcast(&echoteam_domain::ServerFrame::MemberChanged {
+        member: fresh.clone(),
     });
-    if !is_owner {
-        return Err(ApiFailure::forbidden("只有工作区所有者可以创建 Agent"));
-    }
-    let username = req.username.trim().to_string();
-    if username.is_empty() || !username.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-        return Err(ApiFailure::bad_request(
-            "用户名只能包含字母、数字、下划线与连字符",
-        ));
-    }
-    let profile = AgentProfile {
-        description: req.description,
-        model: req.model,
-        capabilities: req.capabilities.unwrap_or_default(),
-        tools: req.tools.unwrap_or_default(),
-        subscriptions: Vec::new(),
-    };
-    let display = req.display_name.unwrap_or_else(|| username.clone());
-    let agent = Member::new_agent(&username, &display, profile);
-    let agent_id = agent.id.clone();
-    let (token, cred) = mint_agent_credential(&agent_id);
-    let created = state.store.mutate(|doc| {
-        let created = doc.add_member(agent)?.clone();
-        doc.agent_credentials.push(cred);
-        Ok(created)
-    })?;
-    tracing::info!(agent = %created.username, "创建 Agent");
-    Ok(Json(CreateAgentResponse {
-        me: created,
-        token,
-    }))
+    Ok(Json(fresh))
 }
 
-#[derive(Debug, Serialize)]
-struct AgentSummary {
-    member: Member,
-    online: bool,
-    active_tasks: u32,
+#[derive(Deserialize)]
+struct ChangePasswordRequest {
+    current_password: String,
+    new_password: String,
 }
 
-async fn list_agents(
+async fn change_password(
     State(state): State<AppState>,
-    Authed { .. }: Authed,
-) -> Json<Vec<AgentSummary>> {
-    let agents: Vec<Member> = state.store.read(|doc| {
-        doc.members
-            .iter()
-            .filter(|m| m.kind == MemberKind::Agent)
-            .cloned()
-            .collect()
-    });
-    let list = agents
+    Authed { member }: Authed,
+    Json(req): Json<ChangePasswordRequest>,
+) -> Result<Json<serde_json::Value>, ApiFailure> {
+    if req.new_password.chars().count() < 8 {
+        return Err(ApiFailure::bad_request("新密码至少 8 个字符"));
+    }
+    let cred = state
+        .store
+        .credential(&member.id)
+        .ok_or_else(|| ApiFailure::bad_request("该账号使用令牌登录，没有密码"))?;
+    if !verify_password(&req.current_password, &cred.salt, &cred.hash, cred.iterations) {
+        return Err(ApiFailure::unauthorized("当前密码不正确"));
+    }
+    let (salt, hash, iterations) = echoteam_domain::auth::hash_password(&req.new_password);
+    state.store.set_password(&member.id, &salt, &hash, iterations)?;
+    state.store.audit(
+        Some(&member.workspace_id),
+        Some(&member.id),
+        echoteam_domain::store::action::PASSWORD_CHANGED,
+        Some(("member", &member.id)),
+        None,
+    );
+    // 改密后旧令牌仍有效（自包含 + 无状态），这是已知取舍：要让旧令牌立刻
+    // 失效需要引入令牌版本号并存进成员表，M4 之后再考虑。
+    Ok(Json(serde_json::json!({"ok": true})))
+}
+
+// ─────────────────────────── 工作区 ───────────────────────────
+
+async fn list_workspaces(
+    State(state): State<AppState>,
+    Authed { member }: Authed,
+) -> Json<Vec<WorkspaceMembership>> {
+    let list = state
+        .store
+        .workspaces_for_username(&member.username)
         .into_iter()
-        .map(|member| AgentSummary {
-            online: state.hub.agent_online(&member.id),
-            active_tasks: state.hub.agent_active_tasks(&member.id),
-            member,
+        .filter_map(|ws| {
+            let m = state.store.member_by_username(&ws.id, &member.username)?;
+            Some(WorkspaceMembership {
+                workspace: ws,
+                member_id: m.id,
+                role: m.role,
+            })
         })
         .collect();
     Json(list)
+}
+
+#[derive(Deserialize)]
+struct CreateWorkspaceRequest {
+    name: String,
+    /// 是否同时建一个示例 Agent（默认否——生产工作区不该自带演示机器）。
+    #[serde(default)]
+    with_demo_agent: bool,
+}
+
+async fn create_workspace(
+    State(state): State<AppState>,
+    Authed { member }: Authed,
+    Json(req): Json<CreateWorkspaceRequest>,
+) -> Result<Json<Workspace>, ApiFailure> {
+    let name = req.name.trim();
+    if name.is_empty() || name.chars().count() > 64 {
+        return Err(ApiFailure::bad_request("工作区名需为 1–64 个字符"));
+    }
+    // 任何登录用户都能建新工作区（他是新工作区的 owner）；
+    // 这是"多租户"的基本前提，不需要旧工作区授权。
+    let (workspace, owner) =
+        crate::bootstrap::create_workspace_for(&state.store, name, &member, req.with_demo_agent)
+            .map_err(|e| ApiFailure::bad_request(e.to_string()))?;
+    state.store.audit(
+        Some(&workspace.id),
+        Some(&owner.id),
+        echoteam_domain::store::action::WORKSPACE_CREATE,
+        Some(("workspace", &workspace.id)),
+        Some(serde_json::json!({"name": workspace.name, "from": member.workspace_id})),
+    );
+    Ok(Json(workspace))
+}
+
+// ─────────────────────────── 权限便捷入口 ───────────────────────────
+
+/// 取频道并校验读权限。
+pub fn channel_for_read(
+    state: &AppState,
+    member: &Member,
+    channel_id: &str,
+) -> Result<echoteam_domain::model::Channel, ApiFailure> {
+    let channel = state
+        .store
+        .channel(channel_id)
+        .ok_or_else(|| ApiFailure::not_found("频道不存在"))?;
+    permissions::ensure_workspace(member, &channel.workspace_id)?;
+    permissions::allow_read_channel(member, &channel)?;
+    Ok(channel)
+}
+
+/// 要求某能力（工作区级）。
+pub fn require(state: &AppState, member: &Member, capability: Capability) -> Result<(), ApiFailure> {
+    match permissions::check(state, &member.id, capability) {
+        Ok(_) => Ok(()),
+        Err((code, denied)) => Err(denied_to_failure(code, denied)),
+    }
+}
+
+/// 允许路径参数存在但为空的情况（前端偶尔会传空字符串）。
+pub fn non_empty(value: &str, field: &str) -> Result<String, ApiFailure> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        Err(ApiFailure::bad_request(format!("{field} 不能为空")))
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+/// `Path` 提取的便捷封装（统一成 400 而不是 axum 默认的纯文本）。
+pub fn path_param(Path(value): Path<String>, field: &str) -> Result<String, ApiFailure> {
+    non_empty(&value, field)
+}
+
+/// 未读汇总的对外形状。
+pub fn unread_view(state: &AppState, member: &Member) -> Vec<echoteam_domain::protocol::UnreadCount> {
+    state
+        .store
+        .unread_summary(&member.workspace_id, &member.id)
+        .into_iter()
+        .map(|(channel_id, count)| {
+            let (_, first) = state.store.unread(&member.id, &channel_id);
+            echoteam_domain::protocol::UnreadCount {
+                channel_id,
+                count,
+                first_seq: first,
+            }
+        })
+        .collect()
 }

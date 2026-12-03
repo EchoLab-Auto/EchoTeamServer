@@ -27,4 +27,11 @@ hex = "0.4"
 base64 = "0.22"
 anyhow = "1"
 futures-util = "0.3"
+# Webhook / Web Push 需要真正能连外网：用 reqwest + rustls，避免依赖系统 openssl。
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }
 thiserror = "2"
+rusqlite = { version = "0.37", features = ["bundled"] }
+# Web Push 需要 P-256 ECDSA（VAPID）与 ECDH（aes128gcm）。
+# 手写点运算试过，正确性无法保证（2G 就算错），这里用经过审计的实现。
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "ecdh", "arithmetic", "std"] }
+rand_core = { version = "0.6", features = ["getrandom"] }

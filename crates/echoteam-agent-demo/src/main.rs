@@ -38,7 +38,9 @@ async fn main() -> anyhow::Result<()> {
 async fn handle_task(ctx: TaskContext) -> anyhow::Result<()> {
     let text = ctx.trigger_text();
     let ask_time = text.contains("时间") || text.contains("几点") || text.to_lowercase().contains("time");
-    tracing::info!(chars = text.chars().count(), ask_time, "开始处理");
+    // 需要审批的路径：消息里提到"清理"/"cleanup" 时走一次人工审批
+    let needs_approval = text.contains("清理") || text.to_lowercase().contains("cleanup");
+    tracing::info!(chars = text.chars().count(), ask_time, needs_approval, turn = ctx.task().turn_index, "开始处理");
 
     // 0 号块：正文（先建空壳，稍后流式填充）
     ctx.begin_text()?;
@@ -55,6 +57,32 @@ async fn handle_task(ctx: TaskContext) -> anyhow::Result<()> {
     })?;
     ctx.stream(idx_reasoning, reasoning, 1, Duration::from_millis(18))
         .await?;
+
+    // 需要审批：工具块先标 running，再请求人工确认，等结果决定成功还是拒绝
+    if needs_approval {
+        let idx = ctx.tool_start("call-approve", "cleanup", "清理 /tmp 下 30 天前的临时文件")?;
+        let outcome = ctx
+            .request_approval(
+                "call-approve",
+                "cleanup",
+                "清理 /tmp 下 30 天前的临时文件",
+                Some("会删除文件".to_string()),
+            )
+            .await?;
+        if outcome.approved {
+            let who = outcome.decided_by.unwrap_or_else(|| "管理员".to_string());
+            ctx.tool_finish(idx, "call-approve", "cleanup", "清理 /tmp 下 30 天前的临时文件", &format!("已批准并发起清理（审批人：{who}）"))?;
+            ctx.stream(0, &format!("清理任务已获 {who} 批准，正在执行。"), 3, Duration::from_millis(20))
+                .await?;
+        } else {
+            let why = outcome.note.unwrap_or_else(|| "未说明原因".to_string());
+            ctx.tool_fail(idx, "call-approve", "cleanup", "清理 /tmp 下 30 天前的临时文件", &format!("被拒绝：{why}"))?;
+            ctx.stream(0, &format!("清理被拒绝（{why}），我没有执行任何删除操作。"), 3, Duration::from_millis(20))
+                .await?;
+        }
+        ctx.finish()?;
+        return Ok(());
+    }
 
     // 2 号块：工具调用（running → succeeded）
     let (tool_name, tool_input) = if ask_time {

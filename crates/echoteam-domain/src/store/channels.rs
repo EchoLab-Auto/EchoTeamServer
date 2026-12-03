@@ -1,0 +1,294 @@
+//! 频道与频道成员关系的读写。
+//!
+//! 可见性规则只在这里定义一次（[`Store::visible_channels`]），HTTP 与 WS 两侧
+//! 都调它——M0 曾把规则散在两处，私有频道一度在前端泄露过。
+
+use rusqlite::Row;
+
+use crate::id::now_millis;
+use crate::model::{Channel, ChannelKind};
+
+use super::{Store, StoreError};
+
+const CHANNEL_COLS: &str = "id, workspace_id, name, topic, kind, encrypted, pinned, archived, \
+                            created_at, last_message_at, last_seq";
+
+fn map_channel(row: &Row<'_>) -> Result<Channel, StoreError> {
+    let kind: String = row.get(4)?;
+    Ok(Channel {
+        id: row.get(0)?,
+        workspace_id: row.get(1)?,
+        name: row.get(2)?,
+        topic: row.get(3)?,
+        kind: match kind.as_str() {
+            "private" => ChannelKind::Private,
+            "dm" => ChannelKind::Dm,
+            _ => ChannelKind::Public,
+        },
+        encrypted: row.get::<_, i64>(5)? != 0,
+        member_ids: Vec::new(), // 由 with_members 填充
+        pinned: row.get::<_, i64>(6)? != 0,
+        archived: row.get::<_, i64>(7)? != 0,
+        created_at: row.get(8)?,
+        last_message_at: row.get(9)?,
+        last_seq: row.get::<_, i64>(10)? as u64,
+    })
+}
+
+impl Store {
+    /// 单个频道（含成员列表）。
+    pub fn channel(&self, id: &str) -> Option<Channel> {
+        let mut channel = self
+            .query_one(
+                &format!("SELECT {CHANNEL_COLS} FROM channels WHERE id = ?1"),
+                [id],
+                map_channel,
+            )
+            .ok()
+            .flatten()?;
+        channel.member_ids = self.channel_member_ids(id);
+        Some(channel)
+    }
+
+    pub fn channel_member_ids(&self, channel_id: &str) -> Vec<String> {
+        self.query_all(
+            "SELECT member_id FROM channel_members WHERE channel_id = ?1 ORDER BY joined_at",
+            [channel_id],
+            |row| Ok(row.get(0)?),
+        )
+        .unwrap_or_default()
+    }
+
+    pub fn channel_member_count(&self, channel_id: &str) -> usize {
+        self.query_one(
+            "SELECT COUNT(*) FROM channel_members WHERE channel_id = ?1",
+            [channel_id],
+            |row| Ok(row.get::<_, i64>(0)? as usize),
+        )
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+    }
+
+    pub fn is_channel_member(&self, channel_id: &str, member_id: &str) -> bool {
+        self.query_one(
+            "SELECT 1 FROM channel_members WHERE channel_id = ?1 AND member_id = ?2",
+            rusqlite::params![channel_id, member_id],
+            |row| Ok(row.get::<_, i64>(0)?),
+        )
+        .ok()
+        .flatten()
+        .is_some()
+    }
+
+    /// 某成员可见的频道。**这是可见性规则的唯一来源。**
+    ///
+    /// - public：工作区内全员可见（不要求成员表里有记录，避免"公开频道漏人"）；
+    /// - private / dm：必须在 `channel_members` 里；
+    /// - archived：对普通读取隐藏（管理接口另有参数）。
+    ///
+    /// 排序：DM 优先，然后按最近活跃时间倒序——和飞书/Slack 的侧栏一致。
+    pub fn visible_channels(&self, workspace_id: &str, member_id: &str) -> Vec<Channel> {
+        let mut list = self
+            .query_all(
+                &format!(
+                    "SELECT {CHANNEL_COLS} FROM channels c WHERE c.workspace_id = ?1 \
+                     AND c.archived = 0 AND (c.kind = 'public' OR EXISTS ( \
+                       SELECT 1 FROM channel_members m WHERE m.channel_id = c.id AND m.member_id = ?2))"
+                ),
+                rusqlite::params![workspace_id, member_id],
+                map_channel,
+            )
+            .unwrap_or_default();
+        for ch in list.iter_mut() {
+            ch.member_ids = self.channel_member_ids(&ch.id);
+        }
+        list.sort_by(|a, b| {
+            let rank = |c: &Channel| usize::from(c.kind != ChannelKind::Dm);
+            rank(a)
+                .cmp(&rank(b))
+                .then(b.last_message_at.cmp(&a.last_message_at))
+        });
+        list
+    }
+
+    /// 工作区内全部频道（管理接口 / 审计用，不做可见性过滤）。
+    pub fn all_channels(&self, workspace_id: &str) -> Vec<Channel> {
+        let mut list = self
+            .query_all(
+                &format!(
+                    "SELECT {CHANNEL_COLS} FROM channels WHERE workspace_id = ?1 ORDER BY created_at"
+                ),
+                [workspace_id],
+                map_channel,
+            )
+            .unwrap_or_default();
+        for ch in list.iter_mut() {
+            ch.member_ids = self.channel_member_ids(&ch.id);
+        }
+        list
+    }
+
+    /// 建频道。公开频道自动纳入工作区全部成员（与 `add_member` 对称）。
+    pub fn create_channel(
+        &self,
+        workspace_id: &str,
+        name: &str,
+        kind: ChannelKind,
+        member_ids: Vec<String>,
+    ) -> Result<Channel, StoreError> {
+        if self.workspace(workspace_id).is_none() {
+            return Err(StoreError::NotFound(format!("工作区 {workspace_id}")));
+        }
+        // 非 DM 的频道名在工作区内唯一；DM 的名字是"对方显示名"，允许重复
+        if kind != ChannelKind::Dm {
+            let exists: Option<String> = self
+                .query_one(
+                    "SELECT id FROM channels WHERE workspace_id = ?1 AND name = ?2 AND kind != 'dm'",
+                    rusqlite::params![workspace_id, name],
+                    |row| Ok(row.get(0)?),
+                )
+                .ok()
+                .flatten();
+            if exists.is_some() {
+                return Err(StoreError::Conflict(format!("频道名 {name} 已存在")));
+            }
+        }
+        let mut channel = Channel::new(name, kind, member_ids.clone());
+        channel.workspace_id = workspace_id.to_string();
+        let channel_for_tx = channel.clone();
+        let auto_all = kind == ChannelKind::Public;
+        self.tx(|tx| {
+            tx.execute(
+                "INSERT INTO channels (id, workspace_id, name, topic, kind, encrypted, pinned, \
+                 archived, created_at, last_message_at, last_seq) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                rusqlite::params![
+                    channel_for_tx.id,
+                    channel_for_tx.workspace_id,
+                    channel_for_tx.name,
+                    channel_for_tx.topic,
+                    kind_str(channel_for_tx.kind),
+                    channel_for_tx.encrypted as i64,
+                    channel_for_tx.pinned as i64,
+                    channel_for_tx.archived as i64,
+                    channel_for_tx.created_at,
+                    channel_for_tx.last_message_at,
+                    channel_for_tx.last_seq as i64,
+                ],
+            )?;
+            let now = now_millis();
+            for member_id in &member_ids {
+                tx.execute(
+                    "INSERT OR IGNORE INTO channel_members (channel_id, member_id, joined_at) \
+                     VALUES (?1, ?2, ?3)",
+                    rusqlite::params![channel_for_tx.id, member_id, now],
+                )?;
+            }
+            if auto_all {
+                tx.execute(
+                    "INSERT OR IGNORE INTO channel_members (channel_id, member_id, joined_at) \
+                     SELECT ?1, id, ?2 FROM members WHERE workspace_id = ?3",
+                    rusqlite::params![channel_for_tx.id, now, workspace_id],
+                )?;
+            }
+            Ok(())
+        })?;
+        channel.member_ids = self.channel_member_ids(&channel.id);
+        Ok(channel)
+    }
+
+    /// 批量加成员（幂等）。
+    pub fn add_channel_members(
+        &self,
+        channel_id: &str,
+        member_ids: &[String],
+    ) -> Result<usize, StoreError> {
+        let now = now_millis();
+        self.tx(|tx| {
+            let mut added = 0;
+            for member_id in member_ids {
+                added += tx.execute(
+                    "INSERT OR IGNORE INTO channel_members (channel_id, member_id, joined_at) \
+                     VALUES (?1, ?2, ?3)",
+                    rusqlite::params![channel_id, member_id, now],
+                )?;
+            }
+            Ok(added)
+        })
+    }
+
+    pub fn remove_channel_member(
+        &self,
+        channel_id: &str,
+        member_id: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "DELETE FROM channel_members WHERE channel_id = ?1 AND member_id = ?2",
+            rusqlite::params![channel_id, member_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// 更新频道元信息（名称 / 主题 / 置顶 / 归档 / 加密标记）。
+    pub fn update_channel(&self, channel: &Channel) -> Result<(), StoreError> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE channels SET name=?2, topic=?3, pinned=?4, archived=?5, encrypted=?6 \
+             WHERE id=?1",
+            rusqlite::params![
+                channel.id,
+                channel.name,
+                channel.topic,
+                channel.pinned as i64,
+                channel.archived as i64,
+                channel.encrypted as i64,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!("频道 {}", channel.id)));
+        }
+        Ok(())
+    }
+
+    /// 删除频道及其成员关系、读游标、密钥。
+    ///
+    /// 消息保留（`channel_id` 悬空但不参与任何查询）——比级联删掉整段历史安全：
+    /// 误删频道后仍能从备份里按 id 捞回来。
+    pub fn delete_channel(&self, channel_id: &str) -> Result<bool, StoreError> {
+        self.tx(|tx| {
+            tx.execute("DELETE FROM channel_members WHERE channel_id = ?1", [channel_id])?;
+            tx.execute("DELETE FROM read_cursors WHERE channel_id = ?1", [channel_id])?;
+            tx.execute("DELETE FROM channel_keys WHERE channel_id = ?1", [channel_id])?;
+            let changed = tx.execute("DELETE FROM channels WHERE id = ?1", [channel_id])?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// 两人是否已有 DM 频道（单聊去重）。
+    pub fn find_dm(&self, workspace_id: &str, a: &str, b: &str) -> Option<Channel> {
+        let id: Option<String> = self
+            .query_one(
+                "SELECT c.id FROM channels c \
+                 WHERE c.workspace_id = ?1 AND c.kind = 'dm' \
+                   AND EXISTS (SELECT 1 FROM channel_members m WHERE m.channel_id=c.id AND m.member_id=?2) \
+                   AND EXISTS (SELECT 1 FROM channel_members m WHERE m.channel_id=c.id AND m.member_id=?3) \
+                   AND (SELECT COUNT(*) FROM channel_members m WHERE m.channel_id=c.id) = 2 \
+                 LIMIT 1",
+                rusqlite::params![workspace_id, a, b],
+                |row| Ok(row.get(0)?),
+            )
+            .ok()
+            .flatten();
+        id.and_then(|id| self.channel(&id))
+    }
+}
+
+pub(crate) fn kind_str(kind: ChannelKind) -> &'static str {
+    match kind {
+        ChannelKind::Public => "public",
+        ChannelKind::Private => "private",
+        ChannelKind::Dm => "dm",
+    }
+}

@@ -8,10 +8,12 @@
 //!
 //! - **注册优先**：首帧必须是 `Register`（10s 超时），之后才允许任何任务帧；
 //! - **任务绑定**：`Begin` 之前 `Delta` 无落点，直接报错而不是静默丢弃；
-//! - **一次 Begin**：同一 `task_id` 只能创建一条消息（`bind_task_message` 把关），
-//!   防止 Agent 重发把频道刷成两条半截消息；
+//! - **一次 Begin**：同一 `task_id` 只能创建一条消息，防止 Agent 重发把频道
+//!   刷成两条半截消息；
 //! - **断开即收尾**：连接断开时把该 Agent 的在途任务标成 `Failed` 并写一条
-//!   Notice，避免前端永远停在"生成中"。
+//!   Notice，避免前端永远停在"生成中"；
+//! - **审批是阻塞的**：`RequestApproval` 之后 Agent 只该等 `ApprovalDecision`，
+//!   不该自己继续执行（协议层拦不住，靠文档 + 示例 SDK 的正确用法）。
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -22,6 +24,7 @@ use axum::response::{IntoResponse, Response};
 use echoteam_domain::id::now_millis;
 use echoteam_domain::model::{Block, MessageMeta, MessageState, Presence};
 use echoteam_domain::protocol::{AgentInbound, AgentOutbound};
+use echoteam_domain::store::{ApprovalRecord, ApprovalStatus};
 use futures_util::{SinkExt, StreamExt};
 
 use crate::bootstrap::token_hash;
@@ -40,11 +43,7 @@ pub async fn handler(
         .into_response()
 }
 
-async fn run(
-    socket: WebSocket,
-    state: AppState,
-    params: HashMap<String, String>,
-) {
+async fn run(socket: WebSocket, state: AppState, params: HashMap<String, String>) {
     let (mut sink, mut stream) = socket.split();
 
     // ── 1. 注册（支持 query 里带 token，省一次往返） ──
@@ -60,18 +59,18 @@ async fn run(
                 match serde_json::from_str::<AgentInbound>(text.as_str()) {
                     Ok(frame @ AgentInbound::Register { .. }) => frame,
                     Ok(_) => {
-                        let _ = send(&mut sink, &AgentOutbound::error(
-                            "register_first",
-                            "首帧必须是 register",
-                        ))
+                        let _ = send(
+                            &mut sink,
+                            &AgentOutbound::error("register_first", "首帧必须是 register"),
+                        )
                         .await;
                         return;
                     }
                     Err(e) => {
-                        let _ = send(&mut sink, &AgentOutbound::error(
-                            "bad_frame",
-                            format!("帧解析失败: {e}"),
-                        ))
+                        let _ = send(
+                            &mut sink,
+                            &AgentOutbound::error("bad_frame", format!("帧解析失败: {e}")),
+                        )
                         .await;
                         return;
                     }
@@ -95,46 +94,41 @@ async fn run(
     };
 
     let hash = token_hash(&token);
-    let found = state.store.read(|doc| doc.agent_by_token_hash(&hash).cloned());
-    let Some(agent) = found else {
-        let _ = send(&mut sink, &AgentOutbound::error("unauthorized", "Agent 令牌无效")).await;
+    let Some(agent) = state.store.member_by_agent_token(&hash) else {
+        let _ = send(
+            &mut sink,
+            &AgentOutbound::error("unauthorized", "Agent 令牌无效"),
+        )
+        .await;
         return;
     };
     let agent_id = agent.id.clone();
 
     // ── 2. 更新档案 + 上线 ──
-    state.store.mutate(|doc| {
-        if let Some(m) = doc.member_mut(&agent_id) {
-            if let Some(profile) = m.agent.as_mut() {
-                if let Some(caps) = capabilities {
-                    profile.capabilities = caps;
-                }
-                if let Some(tools) = tools {
-                    profile.tools = tools;
-                }
+    if capabilities.is_some() || tools.is_some() {
+        let mut updated = agent.clone();
+        if let Some(profile) = updated.agent.as_mut() {
+            if let Some(caps) = capabilities {
+                profile.capabilities = caps;
+            }
+            if let Some(tools) = tools {
+                profile.tools = tools;
             }
         }
-        if let Some(cred) = doc
-            .agent_credentials
-            .iter_mut()
-            .find(|c| c.member_id == agent_id && c.token_hash == hash)
-        {
-            cred.last_seen_at = Some(now_millis());
-        }
-        Ok(())
-    })
-    .ok();
+        let _ = state.store.update_member(&updated);
+    }
+    state.store.touch_agent_seen(&agent_id);
 
     let caps = state
         .store
-        .read(|doc| doc.member(&agent_id).and_then(|m| m.agent.as_ref()).map(|p| p.capabilities))
+        .member(&agent_id)
+        .and_then(|m| m.agent.map(|p| p.capabilities))
         .unwrap_or_default();
     let (_tx, mut rx) = state.hub.register_agent(&agent_id, caps);
     dispatch::mark_presence(&state, &agent_id, Presence::Online);
 
-    let me = state.store.read(|doc| doc.member(&agent_id).cloned());
-    let channels = state.store.read(|doc| doc.visible_channels(&agent_id));
-    if let Some(me) = me {
+    if let Some(me) = state.store.member(&agent_id) {
+        let channels = state.store.visible_channels(&me.workspace_id, &agent_id);
         if send(
             &mut sink,
             &AgentOutbound::Registered {
@@ -168,8 +162,8 @@ async fn run(
             incoming = stream.next() => {
                 match incoming {
                     Some(Ok(WsMessage::Text(text))) => {
-                        if let Err(err) = handle_agent_frame(&state, &agent_id, text.as_str()).await {
-                            let _ = send(&mut sink, &err).await;
+                        if let Err(e) = handle_agent_frame(&state, &agent_id, text.as_str()).await {
+                            let _ = send(&mut sink, &e).await;
                         }
                     }
                     Some(Ok(WsMessage::Ping(payload))) => {
@@ -187,6 +181,7 @@ async fn run(
     }
 
     state.hub.unregister_agent(&agent_id);
+    // 在途任务收尾：不能让前端永远看到"生成中"
     let orphans = state.hub.take_tasks_of_agent(&agent_id);
     for task in orphans {
         if let Some(message_id) = task.message_id {
@@ -195,6 +190,17 @@ async fn run(
                 &task.channel_id,
                 &message_id,
                 "Agent 连接已断开，任务中断",
+            );
+        }
+    }
+    // 该 Agent 的待审批请求全部作废（没人等待了）
+    for record in state.store.approvals_of(&agent.workspace_id, Some(ApprovalStatus::Pending)) {
+        if record.agent_id == agent_id {
+            let _ = state.store.decide_approval(
+                &record.id,
+                ApprovalStatus::Expired,
+                &agent_id,
+                Some("Agent 连接已断开"),
             );
         }
     }
@@ -221,51 +227,14 @@ async fn handle_agent_frame(
     agent_id: &str,
     raw: &str,
 ) -> Result<(), AgentOutbound> {
-    let frame: AgentInbound = serde_json::from_str(raw)
-        .map_err(|e| err("bad_frame", format!("帧解析失败: {e}")))?;
+    let frame: AgentInbound =
+        serde_json::from_str(raw).map_err(|e| err("bad_frame", format!("帧解析失败: {e}")))?;
 
     match frame {
         AgentInbound::Register { .. } => Err(err("already_registered", "连接已注册")),
         AgentInbound::TaskAccept { .. } => Ok(()),
-        AgentInbound::Begin { task_id, blocks } => {
-            let task = state
-                .hub
-                .task(&task_id)
-                .ok_or_else(|| err("unknown_task", format!("未知任务 {task_id}")))?;
-            if task.agent_id != agent_id {
-                return Err(err("forbidden", "任务不属于该 Agent"));
-            }
-            let meta = MessageMeta {
-                agent_run: Some(echoteam_domain::model::AgentRunRef {
-                    agent_id: agent_id.to_string(),
-                    task_id: task_id.clone(),
-                    model: state.store.read(|doc| {
-                        doc.member(agent_id)
-                            .and_then(|m| m.agent.as_ref())
-                            .and_then(|p| p.model.clone())
-                    }),
-                }),
-                ..Default::default()
-            };
-            let message = state
-                .store
-                .mutate(|doc| {
-                    doc.push_message(
-                        &task.channel_id,
-                        agent_id,
-                        blocks,
-                        MessageState::Streaming,
-                        Some(task.trigger_message_id.clone()),
-                        meta,
-                    )
-                })
-                .map_err(|e| err("store", e.to_string()))?;
-            if state.hub.bind_task_message(&task_id, &message.id).is_none() {
-                return Err(err("already_begun", "该任务已经 Begin 过"));
-            }
-            dispatch::announce_message(state, &message);
-            Ok(())
-        }
+        AgentInbound::Pong => Ok(()),
+        AgentInbound::Begin { task_id, blocks } => begin(state, agent_id, &task_id, blocks),
         AgentInbound::Delta {
             task_id,
             block_index,
@@ -274,9 +243,21 @@ async fn handle_agent_frame(
             let (channel_id, message_id) = task_message(state, agent_id, &task_id)?;
             state
                 .store
-                .mutate(|doc| doc.apply_delta(&message_id, block_index, &delta))
+                .apply_delta(&message_id, block_index, &delta)
                 .map_err(|e| err("store", e.to_string()))?;
             dispatch::announce_delta(state, &channel_id, &message_id, block_index, &delta);
+            Ok(())
+        }
+        AgentInbound::PushBlock { task_id, block } => {
+            let (channel_id, message_id) = task_message(state, agent_id, &task_id)?;
+            state
+                .store
+                .push_block(&message_id, block)
+                .map_err(|e| err("store", e.to_string()))?;
+            if let Some(msg) = state.store.message(&message_id) {
+                dispatch::announce_update(state, &msg);
+            }
+            let _ = channel_id;
             Ok(())
         }
         AgentInbound::SetBlock {
@@ -287,36 +268,33 @@ async fn handle_agent_frame(
             let (channel_id, message_id) = task_message(state, agent_id, &task_id)?;
             state
                 .store
-                .mutate(|doc| doc.set_block(&message_id, block_index, block))
+                .set_block(&message_id, block_index, block)
                 .map_err(|e| err("store", e.to_string()))?;
-            let updated = state.store.read(|doc| doc.message(&message_id).cloned());
-            if let Some(msg) = updated {
+            if let Some(msg) = state.store.message(&message_id) {
                 dispatch::announce_update(state, &msg);
             }
             let _ = channel_id;
             Ok(())
         }
-        AgentInbound::PushBlock { task_id, block } => {
-            let (channel_id, message_id) = task_message(state, agent_id, &task_id)?;
-            let index = state
-                .store
-                .mutate(|doc| doc.push_block(&message_id, block))
-                .map_err(|e| err("store", e.to_string()))?;
-            let updated = state.store.read(|doc| doc.message(&message_id).cloned());
-            if let Some(msg) = updated {
-                dispatch::announce_update(state, &msg);
-            }
-            let _ = (channel_id, index);
-            Ok(())
-        }
+        AgentInbound::RequestApproval {
+            task_id,
+            call_id,
+            tool_name,
+            tool_input,
+            reason,
+        } => request_approval(
+            state, agent_id, &task_id, &call_id, &tool_name, &tool_input, reason,
+        ),
         AgentInbound::End { task_id } => {
             let (channel_id, message_id) = task_message(state, agent_id, &task_id)?;
             let updated = state
                 .store
-                .mutate(|doc| doc.set_message_state(&message_id, MessageState::Final))
+                .set_message_state(&message_id, MessageState::Final)
                 .map_err(|e| err("store", e.to_string()))?;
             dispatch::announce_update(state, &updated);
             dispatch::announce_state(state, &channel_id, &message_id, MessageState::Final);
+            // 消息收尾后通知订阅了该频道的旁听者与外部系统
+            dispatch::publish_event(state, "message.final", message_payload(&updated));
             state.hub.finish_task(&task_id);
             bump_activity(state, agent_id);
             Ok(())
@@ -344,38 +322,65 @@ async fn handle_agent_frame(
             blocks,
             reply_to,
         } => {
-            let meta = MessageMeta {
-                agent_run: Some(echoteam_domain::model::AgentRunRef {
-                    agent_id: agent_id.to_string(),
-                    task_id: String::new(),
-                    model: None,
-                }),
-                ..Default::default()
+            let channel = state
+                .store
+                .channel(&channel_id)
+                .ok_or_else(|| err("not_found", "频道不存在"))?;
+            // Agent 主动发言也要过权限：访客/加密频道规则同样适用
+            let member = state
+                .store
+                .member(agent_id)
+                .ok_or_else(|| err("unauthorized", "Agent 不存在"))?;
+            if channel.encrypted {
+                return Err(err(
+                    "encrypted_channel",
+                    "Agent 不能向加密频道发言（没有频道密钥）",
+                ));
+            }
+            crate::permissions::allow_post_channel(&member, &channel)
+                .map_err(|d| err(d.code, d.message))?;
+            let mentions = state.store.resolve_mentions(&channel.workspace_id, &blocks);
+            let depth = match &reply_to {
+                Some(parent) => state
+                    .store
+                    .message(parent)
+                    .map(|m| m.depth + 1)
+                    .unwrap_or(1),
+                None => 1,
             };
             let message = state
                 .store
-                .mutate(|doc| {
-                    doc.push_message(
-                        &channel_id,
-                        agent_id,
-                        blocks,
-                        MessageState::Final,
-                        reply_to,
-                        meta,
-                    )
-                })
+                .insert_message(
+                    &member.workspace_id,
+                    &channel_id,
+                    agent_id,
+                    blocks,
+                    MessageState::Final,
+                    echoteam_domain::store::NewMessage {
+                        reply_to: reply_to.clone(),
+                        meta: MessageMeta {
+                            agent_run: Some(echoteam_domain::model::AgentRunRef {
+                                agent_id: agent_id.to_string(),
+                                task_id: String::new(),
+                                model: None,
+                            }),
+                            mentions,
+                            client_msg_id: None,
+                        },
+                        depth,
+                    },
+                )
                 .map_err(|e| err("store", e.to_string()))?;
             dispatch::announce_message(state, &message);
+            // Agent @ Agent：走同一套唤醒规则（深度上限在 dispatch 里把关）
+            dispatch::wake_agents(state, &channel, &message);
             Ok(())
         }
         AgentInbound::Typing { channel_id } => {
-            let members = state.store.read(|doc| {
-                doc.channel(&channel_id)
-                    .map(|c| c.member_ids.clone())
-                    .unwrap_or_default()
-            });
+            let members = state.store.channel_member_ids(&channel_id);
+            let targets: Vec<String> = members.into_iter().filter(|m| m != agent_id).collect();
             state.hub.send_to_members(
-                &members,
+                &targets,
                 &echoteam_domain::ServerFrame::Typing {
                     channel_id,
                     member_id: agent_id.to_string(),
@@ -383,8 +388,117 @@ async fn handle_agent_frame(
             );
             Ok(())
         }
-        AgentInbound::Pong => Ok(()),
     }
+}
+
+fn begin(
+    state: &AppState,
+    agent_id: &str,
+    task_id: &str,
+    blocks: Vec<Block>,
+) -> Result<(), AgentOutbound> {
+    let task = state
+        .hub
+        .task(task_id)
+        .ok_or_else(|| err("unknown_task", format!("未知任务 {task_id}")))?;
+    if task.agent_id != agent_id {
+        return Err(err("forbidden", "任务不属于该 Agent"));
+    }
+    let channel = state
+        .store
+        .channel(&task.channel_id)
+        .ok_or_else(|| err("not_found", "频道不存在"))?;
+    if channel.encrypted {
+        return Err(err(
+            "encrypted_channel",
+            "Agent 不能在加密频道产出内容（没有频道密钥）",
+        ));
+    }
+    // 触发消息的深度 + 1：这条 Agent 消息有多"深"，决定了它能否再唤醒别人
+    let depth = state
+        .store
+        .message(&task.trigger_message_id)
+        .map(|m| m.depth + 1)
+        .unwrap_or(1);
+    let meta = MessageMeta {
+        agent_run: Some(echoteam_domain::model::AgentRunRef {
+            agent_id: agent_id.to_string(),
+            task_id: task_id.to_string(),
+            model: state
+                .store
+                .member(agent_id)
+                .and_then(|m| m.agent.and_then(|p| p.model)),
+        }),
+        mentions: Vec::new(),
+        client_msg_id: None,
+    };
+    let message = state
+        .store
+        .insert_message(
+            &channel.workspace_id,
+            &task.channel_id,
+            agent_id,
+            blocks,
+            MessageState::Streaming,
+            echoteam_domain::store::NewMessage {
+                reply_to: Some(task.trigger_message_id.clone()),
+                meta,
+                depth,
+            },
+        )
+        .map_err(|e| err("store", e.to_string()))?;
+    if state.hub.bind_task_message(task_id, &message.id).is_none() {
+        // 已经 Begin 过：把刚插进去的空壳撤回，避免留下幽灵消息
+        let _ = state.store.recall_message(&message.id);
+        return Err(err("already_begun", "该任务已经 Begin 过"));
+    }
+    dispatch::announce_message(state, &message);
+    Ok(())
+}
+
+fn request_approval(
+    state: &AppState,
+    agent_id: &str,
+    task_id: &str,
+    call_id: &str,
+    tool_name: &str,
+    tool_input: &str,
+    reason: Option<String>,
+) -> Result<(), AgentOutbound> {
+    let (channel_id, message_id) = task_message(state, agent_id, task_id)?;
+    let channel = state
+        .store
+        .channel(&channel_id)
+        .ok_or_else(|| err("not_found", "频道不存在"))?;
+    let mut record = ApprovalRecord::new(
+        &channel.workspace_id,
+        &channel_id,
+        task_id,
+        agent_id,
+        tool_name,
+        tool_input,
+        call_id,
+    );
+    record.message_id = Some(message_id.clone());
+    record.note = reason;
+    state
+        .store
+        .insert_approval(&record)
+        .map_err(|e| err("store", e.to_string()))?;
+
+    // 广播审批卡片给频道成员
+    let frame = crate::http_admin::approval_frame(state, &record);
+    let members = state.store.channel_member_ids(&channel_id);
+    state.hub.send_to_members(&members, &frame);
+    // 让 Agent 在工具块上看到"等待审批"
+
+    tracing::info!(
+        agent = %agent_id,
+        tool = %tool_name,
+        approval = %record.id,
+        "Agent 请求工具审批"
+    );
+    Ok(())
 }
 
 /// 取任务对应的 `(channel_id, message_id)`；`Begin` 之前调用即报错。
@@ -408,12 +522,10 @@ fn task_message(
 
 /// 把消息标成 Failed 并追加一条错误 Notice。
 fn finish_failed(state: &AppState, channel_id: &str, message_id: &str, reason: &str) {
-    let blocked = state.store.mutate(|doc| {
-        let idx = doc.push_block(message_id, Block::notice(reason))?;
-        let updated = doc.set_message_state(message_id, MessageState::Failed)?;
-        Ok((idx, updated))
+    let result = state.store.push_block(message_id, Block::notice(reason)).and_then(|_| {
+        state.store.set_message_state(message_id, MessageState::Failed)
     });
-    if let Ok((_, updated)) = blocked {
+    if let Ok(updated) = result {
         dispatch::announce_update(state, &updated);
         dispatch::announce_state(state, channel_id, message_id, MessageState::Failed);
     }
@@ -421,11 +533,46 @@ fn finish_failed(state: &AppState, channel_id: &str, message_id: &str, reason: &
 
 fn bump_activity(state: &AppState, agent_id: &str) {
     let active = state.hub.agent_active_tasks(agent_id);
-    state.hub.broadcast(&echoteam_domain::ServerFrame::AgentActivity {
-        member_id: agent_id.to_string(),
-        active_tasks: active,
-    });
+    state
+        .hub
+        .broadcast(&echoteam_domain::ServerFrame::AgentActivity {
+            member_id: agent_id.to_string(),
+            active_tasks: active,
+        });
     if active == 0 {
         dispatch::mark_presence(state, agent_id, Presence::Online);
+    }
+}
+
+fn message_payload(message: &echoteam_domain::model::Message) -> serde_json::Value {
+    serde_json::json!({
+        "id": message.id,
+        "channel_id": message.channel_id,
+        "seq": message.seq,
+        "sender_id": message.sender_id,
+        "state": "final",
+        "text": message.plain_text(),
+        "created_at": message.created_at,
+        "mentions": message.meta.mentions,
+    })
+}
+
+/// 供 `rtc` 与测试使用的便利：当前时间（避免各处重复 import）。
+#[allow(dead_code)]
+fn _now() -> i64 {
+    now_millis()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_payload_contains_core_fields() {
+        let msg = echoteam_domain::model::Message::new_text("chn_1", "agt_1", 3, "你好");
+        let v = message_payload(&msg);
+        assert_eq!(v["channel_id"], "chn_1");
+        assert_eq!(v["seq"], 3);
+        assert_eq!(v["text"], "你好");
     }
 }
