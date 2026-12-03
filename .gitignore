@@ -1,0 +1,16 @@
+# Rust 构建产物
+/target
+**/*.rs.bk
+
+# 运行期数据：含 Agent 明文令牌与整份工作区文档，绝不入库
+/data
+/echoteam.config.json
+
+# 日志
+*.log
+
+# 编辑器
+.idea/
+.vscode/
+*.iml
+.DS_Store

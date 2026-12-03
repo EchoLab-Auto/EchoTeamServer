@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/echoteam-domain",
+    "crates/echoteam-server",
+    "crates/echoteam-agent-demo",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["EchoLab-Auto"]
+repository = "https://github.com/EchoLab-Auto/EchoTeamServer"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["ws", "macros"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+anyhow = "1"
+futures-util = "0.3"
+thiserror = "2"

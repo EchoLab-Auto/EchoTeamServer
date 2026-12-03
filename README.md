@@ -1,0 +1,104 @@
+# EchoTeam Server
+
+> 一个定位类似飞书的即时通讯系统，**把 Agent 当作一等成员**而不是外挂机器人。
+> Rust（axum + tokio）实现，与 [EchoTeamClient](../EchoTeamClient) 配套。
+
+## 为什么是"Agent 一等成员"
+
+多数 IM 的机器人是外部 webhook：没有身份、不在成员列表、不能被 @、只能吐纯文本。
+EchoTeam 的模型里 Agent 就是 `Member`：
+
+- 和人类共用成员表、频道成员关系、在线状态，可以被 `@username` 提及；
+- 多一个 `AgentProfile`（能力声明 / 工具清单 / 订阅频道）和独立令牌；
+- 走专门的 `/ws/agent` 网关，消息可以携带**推理块**与**工具调用块**，
+  前端折叠展示而不是压成一段文本。
+
+一次 `@Agent` 的时序：
+
+```text
+用户 ──Send──► 服务端：落库(seq) ──MessageCreated──► 频道成员
+                     │
+                     └─ 解析 @ → AgentTask ──► Agent 网关
+                                                │
+        MessageCreated ◄── Begin(blocks) ───────┤
+        BlockDelta     ◄── Delta × N ───────────┤
+        MessageUpdated ◄── PushBlock/SetBlock ──┤
+        MessageState   ◄── End ─────────────────┘
+```
+
+完整设计见 [`docs/architecture.md`](docs/architecture.md)，线协议见
+[`docs/protocol.md`](docs/protocol.md)。
+
+## 快速开始
+
+```bash
+# 1. 启动服务端（首次启动会建 data/ 与初始管理员）
+cargo run -p echoteam-server
+
+# 2. 另开一个终端，启动示例 Agent（会读 data/agent-token.txt）
+cargo run -p echoteam-agent-demo
+
+# 3. 端到端自检（登录 → WS → @echo → 流式回包 → 落库校验）
+node scripts/e2e.mjs
+```
+
+默认监听 `127.0.0.1:8787`，开发账号 `admin` / `admin123`（首次启动的种子数据，
+日志里会警告这是开发默认值）。
+
+前端：
+
+```bash
+cd ../EchoTeamClient && npm install && npm run dev   # http://localhost:5173
+```
+
+## 目录
+
+```text
+crates/
+├── echoteam-domain/      领域模型 + 线协议 + 存储 + 鉴权（零网络依赖，13 个单测）
+├── echoteam-server/      axum 装配：HTTP API、/ws（人类）、/ws/agent（Agent 网关）
+└── echoteam-agent-demo/  示例 Agent：流式 + 推理 + 工具调用 + 取消
+scripts/e2e.mjs           端到端验证脚本（26 项检查）
+docs/                     架构与协议
+```
+
+## 配置
+
+`echoteam.config.json`（可选）+ 环境变量覆盖：
+
+| 环境变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `ECHOTEAM_BIND` | `127.0.0.1:8787` | 监听地址 |
+| `ECHOTEAM_DATA_DIR` | `data` | 数据目录（文档 + Agent 令牌） |
+| `ECHOTEAM_TOKEN_SECRET` | 自动生成并回写 | 令牌签名密钥 |
+| `ECHOTEAM_ADMIN_USER` / `ECHOTEAM_ADMIN_PASSWORD` | `admin` / `admin123` | 首次启动的初始管理员 |
+| `ECHOTEAM_DEMO_AGENT` | `true` | 是否创建示例 Agent `echo` |
+| `ECHOTEAM_TOKEN_TTL_SECS` | `604800` | 登录令牌有效期 |
+| `ECHOTEAM_LOG` | `echoteam_server=info` | 日志过滤 |
+
+> `data/` 与 `echoteam.config.json` 含密钥，已在 `.gitignore` 中排除。
+
+前端通过 `ECHOTEAM_BACKEND` 指定 vite 代理目标（默认 `http://127.0.0.1:8787`）。
+
+## 测试
+
+```bash
+cargo test --workspace     # 领域层单测 + 协议形状测试
+node scripts/e2e.mjs       # 端到端（需要 server + agent 已在跑）
+```
+
+## 路线图
+
+| 里程碑 | 内容 | 状态 |
+| --- | --- | --- |
+| **M0** | 登录 / 频道 / 消息 / 流式 Block / Agent 网关 / 示例 Agent / Web 客户端 | 已完成 |
+| M1 | 未读与已读、搜索、编辑撤回、改密、成员管理、附件上传 | 计划 |
+| M2 | SQLite 存储、工具审批流、多轮上下文、Agent 互相 @ | 计划 |
+| M3 | 多工作区、权限模型、审计日志、Webhook 集成 | 计划 |
+| M4 | 端到端加密、离线推送、音视频 | 愿景 |
+
+## 已知取舍（M0）
+
+- 单进程、单工作区；存储全量在内存后整份 JSON 落盘（上万条消息后换 SQLite）。
+- 无消息级权限：私有频道靠成员关系，频道内不再细分。
+- 同一 Agent 重连时旧连接的收尾可能误删新连接（代价是漏收一条任务）。

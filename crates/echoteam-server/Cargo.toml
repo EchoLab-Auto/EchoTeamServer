@@ -1,0 +1,27 @@
+[package]
+name = "echoteam-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "EchoTeam 服务端：HTTP API + 人类客户端 WS + Agent 网关 WS"
+
+[[bin]]
+name = "echoteam-server"
+path = "src/main.rs"
+
+[dependencies]
+echoteam-domain = { path = "../echoteam-domain" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+sha2.workspace = true
+hex.workspace = true
+futures-util.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,394 @@
+//! 领域模型。
+//!
+//! 刻意保持"扁平 + 可全量序列化"：整个工作区就是一份 JSON 文档，M0 阶段
+//! 便于调试与迁移，接口形状不因存储后端而变。
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::id::{mint, now_millis};
+
+pub type Id = String;
+
+// ─────────────────────────── 成员 ───────────────────────────
+
+/// 成员种类。**这是整个产品的核心区分点**：Agent 与人类平级。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberKind {
+    Human,
+    Agent,
+}
+
+impl MemberKind {
+    pub fn is_agent(self) -> bool {
+        matches!(self, MemberKind::Agent)
+    }
+}
+
+/// 在线状态。Agent 的 `Busy` 表示正在跑任务，不是"忙勿扰"。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Presence {
+    Online,
+    Away,
+    Busy,
+    #[default]
+    Offline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    pub id: Id,
+    pub username: String,
+    pub display_name: String,
+    pub kind: MemberKind,
+    #[serde(default)]
+    pub presence: Presence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub created_at: i64,
+    /// Agent 专属档案；`kind == Agent` 时必然是 `Some`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentProfile>,
+}
+
+impl Member {
+    pub fn new_human(username: &str, display_name: &str) -> Self {
+        Self {
+            id: mint("usr"),
+            username: username.to_string(),
+            display_name: display_name.to_string(),
+            kind: MemberKind::Human,
+            presence: Presence::Offline,
+            avatar: None,
+            title: None,
+            created_at: now_millis(),
+            agent: None,
+        }
+    }
+
+    pub fn new_agent(username: &str, display_name: &str, profile: AgentProfile) -> Self {
+        Self {
+            id: mint("agt"),
+            username: username.to_string(),
+            display_name: display_name.to_string(),
+            kind: MemberKind::Agent,
+            presence: Presence::Offline,
+            avatar: None,
+            title: None,
+            created_at: now_millis(),
+            agent: Some(profile),
+        }
+    }
+
+    pub fn is_agent(&self) -> bool {
+        self.kind.is_agent()
+    }
+}
+
+/// Agent 的静态档案（持久化部分）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentProfile {
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub capabilities: AgentCapabilities,
+    #[serde(default)]
+    pub tools: Vec<AgentTool>,
+    /// 主动式 Agent 订阅的频道（非 `proactive` 的 Agent 靠 @ 唤起，无需订阅）。
+    #[serde(default)]
+    pub subscriptions: Vec<Id>,
+}
+
+impl AgentProfile {
+    pub fn new(description: &str) -> Self {
+        Self {
+            description: description.to_string(),
+            model: None,
+            capabilities: AgentCapabilities::default(),
+            tools: Vec::new(),
+            subscriptions: Vec::new(),
+        }
+    }
+}
+
+/// 能力声明：客户端据此决定 UI 形态，服务端据此决定是否接受相应帧。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCapabilities {
+    /// 支持逐字流式增量。
+    pub streaming: bool,
+    /// 支持展示推理过程。
+    pub reasoning: bool,
+    /// 支持工具调用块（含状态流转）。
+    pub tool_calls: bool,
+    /// 支持多轮（可在同一频道里继续对话）。
+    pub multi_turn: bool,
+    /// 支持主动发言（不需要 @ 也会参与订阅频道）。
+    pub proactive: bool,
+}
+
+impl Default for AgentCapabilities {
+    fn default() -> Self {
+        Self {
+            streaming: true,
+            reasoning: false,
+            tool_calls: false,
+            multi_turn: true,
+            proactive: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTool {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// 需要人工确认才可执行（M2 接入审批流，M0 仅展示）。
+    #[serde(default)]
+    pub requires_approval: bool,
+}
+
+// ─────────────────────────── 频道 ───────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelKind {
+    /// 工作区公开频道，新成员自动加入。
+    Public,
+    /// 私有频道，仅成员可见。
+    Private,
+    /// 单聊（两人的私有频道，`member_ids` 恰好两人）。
+    Dm,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Channel {
+    pub id: Id,
+    pub name: String,
+    #[serde(default)]
+    pub topic: String,
+    pub kind: ChannelKind,
+    pub member_ids: Vec<Id>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub archived: bool,
+    pub created_at: i64,
+    pub last_message_at: i64,
+    /// 频道内消息序号水位（每条新消息 +1）。
+    #[serde(default)]
+    pub last_seq: u64,
+}
+
+impl Channel {
+    pub fn new(name: &str, kind: ChannelKind, member_ids: Vec<Id>) -> Self {
+        let now = now_millis();
+        Self {
+            id: mint("chn"),
+            name: name.to_string(),
+            topic: String::new(),
+            kind,
+            member_ids,
+            pinned: false,
+            archived: false,
+            created_at: now,
+            last_message_at: now,
+            last_seq: 0,
+        }
+    }
+
+    pub fn has_member(&self, member_id: &str) -> bool {
+        self.member_ids.iter().any(|m| m == member_id)
+    }
+}
+
+// ─────────────────────────── 消息 ───────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageState {
+    /// 正在生成（Agent 流式输出中）。
+    Streaming,
+    Final,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolStatus {
+    Running,
+    Succeeded,
+    Failed,
+}
+
+/// 消息内容块。
+///
+/// 为什么不是 `content: String`：Agent 的产出天然是异构的（正文 / 思考 /
+/// 工具调用），塞进字符串就只能用魔法分隔符，前端再解析回来——那是把领域
+/// 知识泄漏成文本协议。块列表让工具调用成为一等内容，`ChatFold` 直接折叠。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Block {
+    Text {
+        text: String,
+    },
+    Reasoning {
+        text: String,
+    },
+    Tool {
+        call_id: String,
+        name: String,
+        #[serde(default)]
+        input: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+        status: ToolStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// 系统提示（"已加入频道""任务被取消"），不算发言。
+    Notice {
+        text: String,
+    },
+    /// 附件（M2 接入对象存储后启用）。
+    Attachment {
+        name: String,
+        url: String,
+        #[serde(default)]
+        mime: String,
+        #[serde(default)]
+        size: u64,
+    },
+}
+
+impl Block {
+    pub fn text(s: impl Into<String>) -> Self {
+        Block::Text { text: s.into() }
+    }
+
+    pub fn notice(s: impl Into<String>) -> Self {
+        Block::Notice { text: s.into() }
+    }
+
+    /// 检索/预览用的纯文本（不含工具与思考）。
+    pub fn plain_text(&self) -> Option<&str> {
+        match self {
+            Block::Text { text } | Block::Reasoning { text } | Block::Notice { text } => Some(text),
+            Block::Tool { .. } | Block::Attachment { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    pub id: Id,
+    pub channel_id: Id,
+    /// 频道内单调递增序号（前端据此排序与补拉）。
+    pub seq: u64,
+    pub sender_id: Id,
+    pub blocks: Vec<Block>,
+    pub state: MessageState,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<Id>,
+    #[serde(default)]
+    pub meta: MessageMeta,
+}
+
+impl Message {
+    pub fn new_text(channel_id: &str, sender_id: &str, seq: u64, text: &str) -> Self {
+        let now = now_millis();
+        Self {
+            id: mint("msg"),
+            channel_id: channel_id.to_string(),
+            seq,
+            sender_id: sender_id.to_string(),
+            blocks: vec![Block::text(text)],
+            state: MessageState::Final,
+            created_at: now,
+            updated_at: now,
+            reply_to: None,
+            meta: MessageMeta::default(),
+        }
+    }
+
+    pub fn plain_text(&self) -> String {
+        self.blocks
+            .iter()
+            .filter_map(Block::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// 消息里 @ 到的成员 id（由服务端从文本 `@username` 解析后写入 meta）。
+    pub fn mentioned_ids(&self) -> &[Id] {
+        &self.meta.mentions
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageMeta {
+    /// Agent 产出消息的溯源信息（哪次任务、哪个模型）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_run: Option<AgentRunRef>,
+    /// 被 @ 的成员 id（服务端解析，客户端只读）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<Id>,
+    /// 客户端幂等键（重发去重）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_msg_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRunRef {
+    pub agent_id: Id,
+    pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+// ─────────────────────────── 工作区 ───────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Workspace {
+    pub id: Id,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub owner_id: Id,
+    pub created_at: i64,
+}
+
+// ─────────────────────────── 凭证 ───────────────────────────
+
+/// 人类账号的密码材料（PBKDF2-lite；M2 换 argon2id）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Credential {
+    pub member_id: Id,
+    pub salt: String,
+    pub hash: String,
+    /// 迭代次数，随记录存以便将来提高强度而不失效老密码。
+    pub iterations: u32,
+}
+
+/// Agent 网关令牌（每个 Agent 一条，可轮换）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCredential {
+    pub member_id: Id,
+    pub token_hash: String,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<i64>,
+}
+
+/// 频道成员未读数（按成员 id 索引，简化实现：M0 只在内存里维护，M1 落盘）。
+pub type ReadCursors = BTreeMap<Id, BTreeMap<Id, u64>>;

@@ -1,0 +1,373 @@
+//! 线协议：人类客户端帧 / Agent 网关帧 / HTTP DTO。
+//!
+//! 三个约定贯穿全文件：
+//!
+//! 1. **tagged JSON**：所有帧都是 `{"type": "message_created", ...}` 形状，
+//!    前端可按 `type` 直接分发，不需要先猜形状。
+//! 2. **两个方向的枚举分开**：`ClientFrame` 只出现在上游，`ServerFrame` 只
+//!    出现在下游。用同一个枚举双向收发会让"这条帧该不该由我处理"变成隐式
+//!    约定，排障时极难查。
+//! 3. **协议指纹**：每条连接握手都会交换 [`PROTOCOL_VERSION`]，不匹配直接
+//!    拒绝，而不是让旧前端在新服务端上跑出难懂的运行时错误。
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::{
+    AgentCapabilities, AgentTool, Block, Channel, ChannelKind, Id, Member, Message, MessageState,
+    Presence, Workspace,
+};
+
+/// 协议主版本。破坏性改动必须 +1。
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// 服务端标识（握手时返回，便于前端在设置页展示）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerInfo {
+    pub name: String,
+    pub version: String,
+    pub protocol_version: u32,
+}
+
+// ═══════════════════════ 人类客户端 ═══════════════════════
+
+/// 客户端 → 服务端。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientFrame {
+    /// 订阅频道（服务端会先补发这些频道的最近消息）。
+    Subscribe { channel_ids: Vec<Id> },
+    Unsubscribe { channel_ids: Vec<Id> },
+    /// 发送消息。`blocks` 与 `text` 二选一，`text` 是便利写法。
+    Send {
+        channel_id: Id,
+        #[serde(default)]
+        blocks: Vec<Block>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<Id>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_msg_id: Option<String>,
+    },
+    /// 编辑自己的消息（重发全量块，服务端做替换并广播）。
+    Edit { message_id: Id, blocks: Vec<Block> },
+    /// 取消一条正在流式生成的消息（仅发送者或被 @ 的 Agent 可取消）。
+    Cancel { message_id: Id },
+    /// 正在输入（客户端节流到 3s 一次）。
+    Typing { channel_id: Id },
+    /// 标记已读（更新读游标）。
+    Read { channel_id: Id, seq: u64 },
+    Ping,
+}
+
+/// 服务端 → 客户端。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerFrame {
+    Hello {
+        server: ServerInfo,
+        me: Member,
+    },
+    /// 连接建立后的全量快照：工作区 + 我可见的频道 + 成员。
+    Snapshot {
+        workspace: Workspace,
+        channels: Vec<Channel>,
+        members: Vec<Member>,
+        me: Member,
+    },
+    MessageCreated {
+        message: Message,
+    },
+    /// 消息被整体替换（编辑完成、流式段落收尾、工具状态变化）。
+    MessageUpdated {
+        message: Message,
+    },
+    /// 流式增量：把 `delta` 追加到 `blocks[block_index]` 的 text 字段。
+    BlockDelta {
+        channel_id: Id,
+        message_id: Id,
+        block_index: usize,
+        delta: String,
+    },
+    MessageStateChanged {
+        channel_id: Id,
+        message_id: Id,
+        state: MessageState,
+    },
+    PresenceChanged {
+        member_id: Id,
+        presence: Presence,
+    },
+    /// Agent 忙碌度变化（active_tasks），客户端据此渲染"思考中 / 运行中"。
+    AgentActivity {
+        member_id: Id,
+        active_tasks: u32,
+    },
+    ChannelChanged {
+        channel: Channel,
+    },
+    Typing {
+        channel_id: Id,
+        member_id: Id,
+    },
+    /// 发送回执：把客户端的临时 id 与落库 id 对上。
+    Ack {
+        client_msg_id: String,
+        message_id: Id,
+    },
+    /// 订阅补发：某频道最近 N 条（升序）。
+    History {
+        channel_id: Id,
+        messages: Vec<Message>,
+        /// 是否还有更早的消息（前端据此显示"加载更早"）。
+        has_more: bool,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+    Pong,
+}
+
+impl ServerFrame {
+    pub fn error(code: &str, message: impl Into<String>) -> Self {
+        ServerFrame::Error {
+            code: code.to_string(),
+            message: message.into(),
+        }
+    }
+}
+
+// ═══════════════════════ Agent 网关 ═══════════════════════
+
+/// Agent → 服务端。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentInbound {
+    /// 首帧鉴权。`capabilities` / `tools` 缺省表示沿用档案里的声明。
+    Register {
+        token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capabilities: Option<AgentCapabilities>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tools: Option<Vec<AgentTool>>,
+    },
+    /// 接受任务（服务端随后把任务帧发来；此帧用于抑制重复派发）。
+    TaskAccept { task_id: String },
+    /// 开始产出一条流式消息。`blocks` 是初始块（通常是一个空 text 块）。
+    Begin { task_id: String, blocks: Vec<Block> },
+    /// 追加增量到 `block_index` 的 text 字段。
+    Delta {
+        task_id: String,
+        block_index: usize,
+        delta: String,
+    },
+    /// 整块替换（工具状态从 running → succeeded、或写入 reasoning）。
+    SetBlock {
+        task_id: String,
+        block_index: usize,
+        block: Block,
+    },
+    /// 追加一个新块（Agent 想新开一段思考 / 一个工具调用时用）。
+    PushBlock {
+        task_id: String,
+        block: Block,
+    },
+    /// 结束任务（消息转为 `Final`）。
+    End { task_id: String },
+    /// 任务失败（消息转为 `Failed`，`error` 写入末尾 Notice 块）。
+    Fail { task_id: String, error: String },
+    /// 主动发言（不需要任务；`proactive` 能力或 DM 场景）。
+    SendMessage {
+        channel_id: Id,
+        blocks: Vec<Block>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<Id>,
+    },
+    Typing { channel_id: Id },
+    Pong,
+}
+
+/// 服务端 → Agent。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentOutbound {
+    /// 鉴权成功，返回 Agent 自己的成员档案与可见频道。
+    Registered {
+        me: Member,
+        channels: Vec<Channel>,
+        server: ServerInfo,
+    },
+    /// 派发任务。Agent 应当先回 `TaskAccept`（可选），再 `Begin`。
+    Task { task: AgentTask },
+    /// 取消任务（用户点了停止，或消息被删）。
+    Cancel { task_id: String },
+    /// 订阅频道里的新消息（仅 `proactive` Agent 会收到）。
+    Message { message: Message },
+    Error {
+        code: String,
+        message: String,
+    },
+    Ping,
+}
+
+impl AgentOutbound {
+    pub fn error(code: &str, message: impl Into<String>) -> Self {
+        AgentOutbound::Error {
+            code: code.to_string(),
+            message: message.into(),
+        }
+    }
+}
+
+/// 一次派发给 Agent 的任务。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTask {
+    pub task_id: String,
+    pub channel: Channel,
+    pub trigger: Trigger,
+    /// 上下文（最近若干条消息，升序，含触发消息本身）。
+    pub history: Vec<Message>,
+    /// 服务端汇总给 Agent 的指令文本（含 @ 提及与引用内容）。
+    pub instruction: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trigger {
+    pub kind: TriggerKind,
+    pub message: Message,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mentioned_by: Option<Id>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerKind {
+    /// 消息里 @ 了该 Agent。
+    Mention,
+    /// 单聊。
+    Dm,
+    /// 主动式 Agent 的频道订阅。
+    Proactive,
+    /// 人工从 UI 手动唤起（"让这个 Agent 处理"）。
+    Manual,
+}
+
+// ═══════════════════════ HTTP DTO ═══════════════════════
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginResponse {
+    pub token: String,
+    pub expires_at: i64,
+    pub me: Member,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BootstrapResponse {
+    pub workspace: Workspace,
+    pub me: Member,
+    pub channels: Vec<Channel>,
+    pub members: Vec<Member>,
+    pub server: ServerInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateChannelRequest {
+    pub name: String,
+    #[serde(default)]
+    pub topic: String,
+    #[serde(default = "default_channel_kind")]
+    pub kind: ChannelKind,
+    #[serde(default)]
+    pub member_ids: Vec<Id>,
+}
+
+fn default_channel_kind() -> ChannelKind {
+    ChannelKind::Public
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostMessageRequest {
+    #[serde(default)]
+    pub blocks: Vec<Block>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_msg_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessagesResponse {
+    pub channel_id: Id,
+    /// 升序。
+    pub messages: Vec<Message>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiError {
+    pub code: String,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_string(),
+            message: message.into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_frame_roundtrips_as_tagged_json() {
+        let frame = ClientFrame::Send {
+            channel_id: "chn_1".into(),
+            blocks: vec![Block::text("hi")],
+            text: None,
+            reply_to: None,
+            client_msg_id: Some("local-1".into()),
+        };
+        let json = serde_json::to_value(&frame).unwrap();
+        assert_eq!(json["type"], "send");
+        assert_eq!(json["channel_id"], "chn_1");
+        assert_eq!(json["blocks"][0]["type"], "text");
+        let back: ClientFrame = serde_json::from_value(json).unwrap();
+        assert_eq!(back, frame);
+    }
+
+    #[test]
+    fn server_frame_error_helper() {
+        let f = ServerFrame::error("bad_request", "nope");
+        match f {
+            ServerFrame::Error { code, message } => {
+                assert_eq!(code, "bad_request");
+                assert_eq!(message, "nope");
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn agent_frames_are_disjoint_enums() {
+        let inbound: AgentInbound =
+            serde_json::from_value(serde_json::json!({"type":"delta","task_id":"t1","block_index":0,"delta":"x"}))
+                .unwrap();
+        assert!(matches!(inbound, AgentInbound::Delta { .. }));
+        // 反向帧不应被 inbound 解析成功
+        let outbound_json = serde_json::to_value(AgentOutbound::Cancel { task_id: "t1".into() }).unwrap();
+        assert!(serde_json::from_value::<AgentInbound>(outbound_json).is_err());
+    }
+}
