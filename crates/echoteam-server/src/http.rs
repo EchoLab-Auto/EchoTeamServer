@@ -533,19 +533,26 @@ pub fn path_param(Path(value): Path<String>, field: &str) -> Result<String, ApiF
     non_empty(&value, field)
 }
 
-/// 未读汇总的对外形状。
+/// 未读汇总的对外形状（一次聚合查询，不再逐频道补查 `first_seq`）。
 pub fn unread_view(state: &AppState, member: &Member) -> Vec<echoteam_domain::protocol::UnreadCount> {
+    unread_counts_of(state, &member.workspace_id, &member.id)
+}
+
+/// 按 `(workspace_id, member_id)` 取未读汇总——推帧时只知道成员 id，
+/// 不想为此再查一次成员表。
+pub fn unread_counts_of(
+    state: &AppState,
+    workspace_id: &str,
+    member_id: &str,
+) -> Vec<echoteam_domain::protocol::UnreadCount> {
     state
         .store
-        .unread_summary(&member.workspace_id, &member.id)
+        .unread_summary(workspace_id, member_id)
         .into_iter()
-        .map(|(channel_id, count)| {
-            let (_, first) = state.store.unread(&member.id, &channel_id);
-            echoteam_domain::protocol::UnreadCount {
-                channel_id,
-                count,
-                first_seq: first,
-            }
+        .map(|(channel_id, count, first_seq)| echoteam_domain::protocol::UnreadCount {
+            channel_id,
+            count,
+            first_seq,
         })
         .collect()
 }

@@ -188,6 +188,32 @@ async function main() {
     method: 'POST',
     body: { username: invited.member.username, password: invited.password },
   });
+  // 服务端应在"别人往我没看的频道发消息"时主动推 unread_summary——
+  // 客户端算不出别人的读游标，这条只能服务端推。
+  const bobWs = new WebSocket(`${BASE.replace('http', 'ws')}/ws?token=${bobLogin.token}`);
+  const bobFrames = [];
+  bobWs.addEventListener('message', (ev) => bobFrames.push(JSON.parse(ev.data)));
+  await new Promise((res, rej) => {
+    bobWs.addEventListener('open', res, { once: true });
+    bobWs.addEventListener('error', rej, { once: true });
+  });
+  await sleep(600);
+  const beforeCount = bobFrames.filter((f) => f.type === 'unread_summary').length;
+
+  // 主账号往 general 发一条，bob 应该收到新的 unread_summary
+  await must(`/api/channels/${general.id}/messages`, {
+    method: 'POST',
+    token,
+    body: { text: `未读推送测试 ${Date.now()}` },
+  });
+  await sleep(900);
+  const pushFrames = bobFrames.filter((f) => f.type === 'unread_summary');
+  check('新消息后服务端主动推未读汇总', pushFrames.length > beforeCount, `${beforeCount} → ${pushFrames.length}`);
+  const latest = pushFrames[pushFrames.length - 1];
+  const generalCount = latest?.counts?.find((c) => c.channel_id === general.id)?.count ?? 0;
+  check('推送里含该频道的未读计数', generalCount > 0, `count=${generalCount}`);
+  bobWs.close();
+
   const bobUnread = await must('/api/unread', { token: bobLogin.token });
   const generalUnread = bobUnread.find((u) => u.channel_id === general.id);
   check('新成员有未读', (generalUnread?.count ?? 0) > 0, `count=${generalUnread?.count}`);

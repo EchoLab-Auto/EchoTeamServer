@@ -321,8 +321,19 @@ POST /api/agents
 - 拉历史（`GET /messages`）或 `subscribe` 补发时自动推进到最新一条；
 - 客户端显式 `{type:'read', channel_id, seq}`。
 
-服务端在连接建立、订阅、读游标变化、发消息后推 `unread_summary`，
-前端不必轮询。
+服务端在四个时机推 `unread_summary`：
+
+1. 连接建立（`hello` + `snapshot` 之后）；
+2. 处理 `subscribe`；
+3. 处理 `read` 帧；
+4. **频道内出现新消息**（对每个在线频道成员分别计算后各推一份）。
+
+第 4 条是必须的：未读数取决于每个人的读游标，客户端算不出"别人读没读"，
+只能靠服务端推。推送只发给**在线**成员（`client_count_of > 0`），离线成员
+下次连上时拿全量。
+
+一次聚合查询同时返回 `count` 与 `first_seq`（`MIN(seq)`），所以"每条新消息 ×
+每个在线成员"是一次 SQL，不是一次汇总 + N 次补查。
 
 ## 7. E2EE 加密频道（M4）
 

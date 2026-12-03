@@ -426,9 +426,16 @@ impl Store {
     }
 
     /// 工作区内所有频道的未读汇总（侧栏一次拉完，避免 N+1 次请求）。
-    pub fn unread_summary(&self, workspace_id: &str, member_id: &str) -> Vec<(String, u64)> {
+    /// 工作区里所有可见频道的未读汇总：`(channel_id, count, first_unread_seq)`。
+    ///
+    /// 一次聚合查询就拿到三样东西。`first_seq` 是关键：前端点红点要跳到
+    /// "第一条未读"，若分两步（先汇总再逐频道查 MIN(seq)）就是 O(频道数) 次
+    /// 查询——而这条路径在"每条新消息 × 每个在线成员"上，必须能扛住频次。
+    ///
+    /// `MIN(m.seq)` 在 LEFT JOIN 无匹配时为 NULL，这里映射成 0（= 没有未读）。
+    pub fn unread_summary(&self, workspace_id: &str, member_id: &str) -> Vec<(String, u64, u64)> {
         self.query_all(
-            "SELECT c.id, COUNT(m.id) FROM channels c \
+            "SELECT c.id, COUNT(m.id), MIN(m.seq) FROM channels c \
              LEFT JOIN read_cursors r ON r.channel_id = c.id AND r.member_id = ?2 \
              LEFT JOIN messages m ON m.channel_id = c.id AND m.seq > COALESCE(r.seq, 0) \
                   AND m.sender_id != ?2 AND m.state != 'deleted' \
@@ -437,7 +444,13 @@ impl Store {
                     WHERE cm.channel_id = c.id AND cm.member_id = ?2)) \
              GROUP BY c.id",
             rusqlite::params![workspace_id, member_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)? as u64,
+                    row.get::<_, Option<i64>>(2)?.unwrap_or(0) as u64,
+                ))
+            },
         )
         .unwrap_or_default()
     }

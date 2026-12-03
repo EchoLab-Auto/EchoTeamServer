@@ -43,6 +43,7 @@ pub fn announce_message(state: &AppState, message: &Message) {
             message: message.clone(),
         },
     );
+    push_unread_summary(state, &message.channel_id);
     notify_proactive_agents(state, message);
     publish_event(
         state,
@@ -50,6 +51,31 @@ pub fn announce_message(state: &AppState, message: &Message) {
         message.workspace_event_payload(),
     );
     notify_push(state, message);
+}
+
+/// 给该频道内**在线**成员重推未读汇总。
+///
+/// 为什么服务端要主动推：未读数取决于每个人的读游标，客户端自己算不出来
+/// （它不知道别人读了没读）。最早这里只在连接/subscribe/read 时推，导致
+/// "别人发到我没看的频道"不会亮红点——客户端只能本地 +1 硬凑，多端登录时
+/// 必然不准。
+///
+/// 成本：每个在线成员一次聚合查询（`unread_summary` 用 MIN(seq) 一次拿全）。
+/// 离线成员直接跳过——他们没有 UI 需要更新，下次连上会拿到全量。
+fn push_unread_summary(state: &AppState, channel_id: &str) {
+    let Some(channel) = state.store.channel(channel_id) else {
+        return;
+    };
+    for member_id in state.store.channel_member_ids(channel_id) {
+        if state.hub.client_count_of(&member_id) == 0 {
+            continue;
+        }
+        let counts = crate::http::unread_counts_of(state, &channel.workspace_id, &member_id);
+        state.hub.send_to_member(
+            &member_id,
+            &ServerFrame::UnreadSummary { counts },
+        );
+    }
 }
 
 /// 给不在线的频道成员发 Web Push。
