@@ -402,6 +402,12 @@ impl Document {
             if m.id == message.sender_id {
                 continue;
             }
+            // 单聊里对方是 Agent 就一定要响应——这是 DM 的语义，不该要求
+            // Agent 额外声明 proactive。
+            if channel.kind == ChannelKind::Dm {
+                out.push((m.id.clone(), false));
+                continue;
+            }
             let Some(profile) = &m.agent else { continue };
             let proactive = profile.capabilities.proactive
                 && (profile.subscriptions.is_empty() || profile.subscriptions.contains(&channel.id));
@@ -673,6 +679,107 @@ mod tests {
             assert!(ch.has_member(&admin_id));
             assert!(doc.visible_channels(&admin_id).iter().any(|c| c.id == ch_id));
         });
+    }
+
+    #[test]
+    fn dm_wakes_agent_without_proactive_capability() {
+        let (store, admin_id, _general) = seeded();
+        let agent_id = store
+            .mutate(|doc| {
+                let mut profile = crate::model::AgentProfile::new("单聊");
+                profile.capabilities.proactive = false;
+                let agent = doc.add_member(Member::new_agent("bot", "Bot", profile))?.clone();
+                Ok(agent.id)
+            })
+            .unwrap();
+        let dm = store
+            .mutate(|doc| {
+                doc.create_channel(
+                    "Bot",
+                    ChannelKind::Dm,
+                    vec![admin_id.clone(), agent_id.clone()],
+                )
+            })
+            .unwrap();
+        let msg = store
+            .mutate(|doc| {
+                doc.push_message(
+                    &dm.id,
+                    &admin_id,
+                    vec![Block::text("在吗")],
+                    MessageState::Final,
+                    None,
+                    MessageMeta::default(),
+                )
+            })
+            .unwrap();
+        let wakes = store.read(|doc| doc.agents_to_wake(&dm, &msg));
+        assert_eq!(wakes.len(), 1, "单聊必须唤醒 Agent: {wakes:?}");
+        assert_eq!(wakes[0].0, agent_id);
+        assert!(!wakes[0].1, "DM 不是 mention 触发");
+    }
+
+    #[test]
+    fn proactive_agent_only_wakes_in_subscribed_channels() {
+        let (store, admin_id, general) = seeded();
+        let (watcher, other) = store
+            .mutate(|doc| {
+                let mut p = crate::model::AgentProfile::new("观察者");
+                p.capabilities.proactive = true;
+                p.subscriptions = vec![general.clone()];
+                let a = doc.add_member(Member::new_agent("watch", "Watcher", p))?.clone();
+                let b = doc.add_member(Member::new_agent("quiet", "Quiet", crate::model::AgentProfile::new("安静")))?.clone();
+                Ok((a.id, b.id))
+            })
+            .unwrap();
+        let private = store
+            .mutate(|doc| doc.create_channel("secret", ChannelKind::Private, vec![admin_id.clone()]))
+            .unwrap();
+        let msg_in_private = store
+            .mutate(|doc| {
+                doc.push_message(
+                    &private.id,
+                    &admin_id,
+                    vec![Block::text("只在私有频道里说")],
+                    MessageState::Final,
+                    None,
+                    MessageMeta::default(),
+                )
+            })
+            .unwrap();
+        let wakes = store.read(|doc| doc.agents_to_wake(&private, &msg_in_private));
+        assert!(wakes.is_empty(), "订阅了 general 的观察者不该被私有频道唤起: {wakes:?}");
+        assert!(!wakes.iter().any(|(id, _)| id == &other));
+
+        let general_ch = store.read(|doc| doc.channel(&general).unwrap().clone());
+        let msg_in_general = store
+            .mutate(|doc| {
+                doc.push_message(
+                    &general,
+                    &admin_id,
+                    vec![Block::text("随便聊聊")],
+                    MessageState::Final,
+                    None,
+                    MessageMeta::default(),
+                )
+            })
+            .unwrap();
+        let wakes = store.read(|doc| doc.agents_to_wake(&general_ch, &msg_in_general));
+        assert_eq!(wakes.len(), 1, "订阅频道里应唤起且只唤起一个: {wakes:?}");
+        assert_eq!(wakes[0].0, watcher);
+    }
+
+    #[test]
+    fn private_channel_hidden_from_non_members() {
+        let (store, admin_id, _) = seeded();
+        let bob = store
+            .mutate(|doc| doc.add_member(Member::new_human("bob", "Bob")).map(|m| m.id.clone()))
+            .unwrap();
+        let secret = store
+            .mutate(|doc| doc.create_channel("secret", ChannelKind::Private, vec![admin_id.clone()]))
+            .unwrap();
+        assert!(store.read(|doc| doc.visible_channels(&admin_id).iter().any(|c| c.id == secret.id)));
+        assert!(!store.read(|doc| doc.visible_channels(&bob).iter().any(|c| c.id == secret.id)));
     }
 
     #[test]
