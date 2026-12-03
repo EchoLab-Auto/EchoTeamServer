@@ -3,7 +3,10 @@
 三类接口：HTTP（REST）、人类客户端 WS（`/ws`）、Agent 网关 WS（`/ws/agent`）。
 
 所有 WS 帧都是 **tagged JSON**：`{"type": "<变体名 snake_case>", ...字段}`。
-所有时间戳是 **Unix 毫秒**（`created_at` / `updated_at` / `last_message_at`）。
+
+**时间戳单位**：实体上的时间（`created_at` / `updated_at` / `last_message_at` /
+`last_seen_at`）一律是 **Unix 毫秒**。唯一例外是登录响应的 `expires_at`，它是
+**Unix 秒**——与 JWT 的 `exp` 惯例一致，前端只拿它判断"是否过期"，不要当毫秒用。
 
 ## 0. 公共类型
 

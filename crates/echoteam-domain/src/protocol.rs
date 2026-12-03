@@ -264,6 +264,7 @@ pub struct LoginRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoginResponse {
     pub token: String,
+    /// 过期时刻，**Unix 秒**（与 JWT `exp` 惯例一致；本文件其余时间戳都是毫秒）。
     pub expires_at: i64,
     pub me: Member,
 }
