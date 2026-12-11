@@ -62,9 +62,17 @@ impl Default for Config {
             admin_username: "admin".to_string(),
             admin_password: "admin123".to_string(),
             demo_agent: true,
+            // 两类来源：vite 开发服务器（端口 5173），以及桌面/手机壳。
+            // 壳里的页面来自自定义协议而不是 http origin，浏览器照样会带
+            // `Origin: tauri://localhost`（Linux/macOS）或
+            // `Origin: http://tauri.localhost`（Android/Windows），
+            // 不放行的话壳内所有 fetch 都会被 CORS 挡在门外。
             allowed_origins: vec![
                 "http://localhost:5173".to_string(),
                 "http://127.0.0.1:5173".to_string(),
+                "tauri://localhost".to_string(),
+                "http://tauri.localhost".to_string(),
+                "https://tauri.localhost".to_string(),
             ],
             web_dir: None,
             max_upload_bytes: 25 * 1024 * 1024,
