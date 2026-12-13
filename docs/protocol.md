@@ -284,8 +284,8 @@ POST /api/agents
 3. Agent 断线时，其在途任务对应的消息会被标成 `failed` 并追加一条
    `notice` 块，不会永远停在 `streaming`；
 4. `query_history` / `query_members` 的响应带 `request_id`，由 Agent 生成并负责
-   配对——帧协议没有 RPC 语义，并发查询靠它区分（详见
-   [`mcp-integration.md`](mcp-integration.md)）；
+   配对——帧协议没有 RPC 语义，并发查询靠它区分。提出这两个帧的消费方是
+   `agent-module-echo-team`（独立仓，MCP 形态的 Agent 客户端）；
 5. 查询同样受成员关系约束：不是频道成员 → `forbidden`，加密频道则
    `query_history` 返回 `encrypted_channel`。
 
