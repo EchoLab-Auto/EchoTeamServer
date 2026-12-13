@@ -31,3 +31,6 @@ rand_core.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+# 端到端路由测试要 `ServiceExt::oneshot`（把 Router 当成一个 Service 直接调用，
+# 不用真起监听端口）。
+tower = { version = "0.5", features = ["util"] }

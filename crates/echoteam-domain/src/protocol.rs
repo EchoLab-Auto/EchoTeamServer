@@ -28,12 +28,52 @@ pub struct ServerInfo {
     pub protocol_version: u32,
 }
 
+/// 一次客户端发行：服务端告诉客户端「该升到哪个版本、从哪下载、校验值多少」。
+///
+/// 为什么 `sha256` 在协议里而不是只靠 TLS：TLS 保护传输链路，保护不了
+/// 「服务器上的文件被替换」和「下了一半」——客户端必须自己验一遍字节。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateRelease {
+    /// 目标版本（semver，`0.2.0`）。
+    pub version: String,
+    /// 发行说明（纯文本，客户端原样展示）。
+    #[serde(default)]
+    pub notes: String,
+    /// 下载地址：站内相对路径（`/releases/x.exe`）或绝对 URL。
+    pub url: String,
+    /// 字节数，客户端用它显示进度。
+    pub size: u64,
+    /// 小写十六进制 SHA-256，客户端下载后必须校验。
+    pub sha256: String,
+    /// 发行时间（Unix 毫秒）。
+    pub pub_date: i64,
+    /// 安装方式：`nsis`（Windows 安装器）| `app`（macOS 应用包）|
+    /// `appimage` | `deb`。客户端据此决定怎么替换自己。
+    pub kind: String,
+}
+
 // ═══════════════════════ 人类客户端 ═══════════════════════
 
 /// 客户端 → 服务端。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientFrame {
+    /// 客户端自报身份：连上后立刻发一次，服务端据此判断要不要推更新。
+    ///
+    /// **可选**：不发就永远不推更新，服务端不做任何猜测。旧服务端不认识这一
+    /// 帧时会回一条 `bad_frame` 错误帧——无害，客户端忽略即可。
+    ClientHello {
+        /// 客户端自身版本（`0.1.0` 这种 semver）。
+        version: String,
+        /// `windows` | `macos` | `linux` | `web`。
+        platform: String,
+        /// `x86_64` | `aarch64` | `armv7`。
+        arch: String,
+        /// 发行形态：`desktop`（装过、能自替换）或 `web`（浏览器标签页，
+        /// 只能重新加载）。
+        #[serde(default)]
+        flavor: Option<String>,
+    },
     /// 订阅频道（服务端会先补发这些频道的最近消息）。
     Subscribe { channel_ids: Vec<Id> },
     Unsubscribe { channel_ids: Vec<Id> },
@@ -178,6 +218,11 @@ pub enum ServerFrame {
         call_id: Id,
         from: Id,
         payload: serde_json::Value,
+    },
+    /// 有可用的客户端更新：服务端在收到 `ClientHello` 后（版本落后时）或管理员
+    /// 发布新版本时推给它。客户端整条生命周期只信这一帧，不需要轮询。
+    UpdateAvailable {
+        release: UpdateRelease,
     },
     Error {
         code: String,

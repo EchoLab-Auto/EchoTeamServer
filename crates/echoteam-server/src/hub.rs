@@ -184,6 +184,18 @@ impl Hub {
         self.send_to_members(&[member_id.to_string()], frame);
     }
 
+    /// 向**一条连接**投递。
+    ///
+    /// 客户端更新必须按连接走而不是按成员走：同一个人可能同时开着桌面程序和
+    /// 浏览器标签页，前者要 `.exe`、后者只要刷新页面——按成员广播会让两个都
+    /// 收到同一份包。
+    pub fn send_to_conn(&self, conn_id: u64, frame: &ServerFrame) {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(conn) = inner.clients.get(&conn_id) {
+            let _ = conn.tx.try_send(frame.clone());
+        }
+    }
+
     /// 取某 Agent 的下行发送队列（心跳等点对点帧）。
 
     /// 向 Agent 投递网关帧。

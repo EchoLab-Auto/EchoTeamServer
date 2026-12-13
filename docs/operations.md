@@ -7,6 +7,8 @@
 | `<data_dir>/echoteam.db` | SQLite 主库（成员/频道/消息/审计/审批/Webhook/密钥信封） | 热备：`sqlite3 echoteam.db ".backup /backup/$(date +%F).db"`（WAL 模式下可以直接拷） |
 | `<data_dir>/uploads/<xx>/<att_...>` | 附件本体（按 sha256 前两位分目录） | 与库分开：体积大、冷数据、可用 `rsync` 增量 |
 | `<data_dir>/agent-token.txt` | 示例 Agent 明文令牌（0600） | **不要备份**（重新生成即可） |
+| `<data_dir>/releases/index.json` | 客户端发行清单（最新版是哪个、校验值） | 不需要：丢了重新登记一遍即可 |
+| `<data_dir>/releases/files/` | 客户端安装包本体（每个几十到上百 MB） | **不要备份**：出问题重新打包上传更省事 |
 | `echoteam.config.json` | 令牌密钥 + VAPID 私钥（0600） | 与库一起备份，但要加密：丢了它等于所有登录态失效 + 推送订阅全废 |
 | `/tmp/echoteam.*.log` | 运行日志 | 按需 |
 
@@ -27,6 +29,7 @@
 | `ECHOTEAM_QUOTA_MB` | `2048` | 工作区附件总配额 |
 | `ECHOTEAM_APPROVAL_TIMEOUT_SECS` | `600` | 工具审批超时 |
 | `ECHOTEAM_WEB_DIR` | `web/dist` | 前端构建产物目录 |
+| `ECHOTEAM_RELEASES_DIR` | `<data_dir>/releases` | 客户端发行包目录（见下文「客户端发行」） |
 | `ECHOTEAM_VAPID_SUBJECT` | `mailto:admin@example.com` | 推送联系地址（部分推送服务会校验） |
 | `ECHOTEAM_LOG` | `echoteam_server=info` | 日志过滤 |
 
@@ -75,6 +78,74 @@ PBKDF2-lite（sha256 迭代 12000 次 + 每用户盐）。迭代次数随记录�
 - 无备份自动化、无审计日志轮转（`audit_log` 会一直长）。
 - Webhook 只允许 http/https，但不做 DNS 解析后的 IP 校验——内网地址仍可被订阅
   （这是刻意的：自建集成常常就在内网）。多租户环境应加 allowlist。
+
+## 客户端发行（推送更新）
+
+服务端是客户端更新的**唯一来源**：它记着「最新版是哪个」，并在客户端连上来时
+判断要不要提示升级。
+
+### 目录
+
+```text
+<data_dir>/releases/
+├── index.json      ← 清单（服务端唯一负责写的文件，可以直接 cat 看）
+└── files/          ← 安装包原件
+    └── EchoTeam_0.2.0_x64-setup.exe
+```
+
+`index.json` 坏了不会让服务起不来（记一条错误日志后按空清单启动）；发行包丢
+了也不会——重传一次再登记即可。所以这两份东西**不需要进备份策略**。
+
+### 发布一次新版本
+
+```bash
+# 1. 打包（客户端仓库的 CI 会产出这些）
+#    Windows: *.exe（NSIS 安装器）
+#    macOS:   *.app.tar.gz
+#    Linux:   *.AppImage
+
+# 2. 把包放到服务端
+scp EchoTeam_0.2.0_x64-setup.exe me@server:<data_dir>/releases/files/
+
+# 3. 登记（在客户端仓库里跑；服务端会自己算 SHA-256 与字节数）
+export ECHOTEAM_TOKEN=<管理员令牌>
+node scripts/publish-release.mjs \
+  --server http://192.168.31.151:8788 \
+  --file ./EchoTeam_0.2.0_x64-setup.exe \
+  --version 0.2.0 --platform windows --arch x86_64 --kind nsis
+```
+
+登记成功后服务端**立刻**遍历在线连接，所有版本低于 `0.2.0` 的客户端当场收到
+`update_available` 帧。没在线的客户端下次连上来时会收到。
+
+`--arch any` 用于「一个包通吃」的发行（例如 macOS 的 universal 包）。
+
+### 浏览器形态也要发一条
+
+网页形态（用户直接用浏览器打开）不需要安装包，但需要告诉浏览器「该刷新
+了」。发一条空的 web 记录即可：
+
+```bash
+node scripts/publish-release.mjs --server … --version 0.2.0 \
+  --platform web --arch any --kind web
+```
+
+它的 `url` 是空串，客户端看到就知道"不用下载，刷新页面就行"。
+
+### 监控
+
+`GET /api/health` 里的 `update_clients` 是**已上报版本号的连接数**。如果它长期
+是 0 而 `clients` 不是 0，说明客户端没发 `client_hello`（旧版客户端），更新
+提示不会出现。
+
+### 已知边界
+
+- **没有签名**。校验只到 SHA-256：防得住「传了一半」「文件被换但清单没换」，
+  防不住「服务器被完全接管」（能同时改文件和清单）。这是「不用代码签名证书」
+  这个选择的代价，写在这里免得将来有人误以为它防篡改。
+- **deb 装的客户端不会自动更新**（需要 root）。登记 `kind: deb` 不会让客户端
+  去尝试安装，它只会提示用户手动装。
+- 安装包体积算在磁盘上，不进附件配额。定期清理 `files/` 里没人用的旧包。
 
 ## 部署（常驻服务）
 
@@ -130,5 +201,8 @@ journalctl --user -u echoteam -f
 | 消息发出但对方收不到 | `GET /api/health` 看 `clients`；私有频道要确认对方在 `channel_members` |
 | Agent 一直"不在线" | Agent 进程是否连上；令牌是否轮换过（旧令牌立即失效） |
 | 审批点了没反应 | Agent 是否断线（断线会作废所有 pending，Agent 侧要重新发起） |
+| 客户端不提示更新 | 是不是旧客户端（没发 `client_hello`）；`/api/health` 的 `update_clients` 是否为 0;`releases/index.json` 里有没有更高版本 |
+| 登记报"文件不存在" | 安装包是不是放进了 `<data_dir>/releases/files/`（不是 `releases/` 根下） |
+| 客户端下载到一半失败 | 服务端和客户端之间的反向代理是否限制了响应体大小；`/releases/*` 是流式返回的，代理的超时也要够 |
 | 推送没到 | 是否 HTTPS（SW 只在安全上下文可用）；`/api/push/vapid` 的 `enabled` |
 | Webhook 不投递 | `webhook_deliveries` 表的 `status`/`error`/`next_retry_at` |

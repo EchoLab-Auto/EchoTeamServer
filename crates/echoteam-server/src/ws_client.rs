@@ -27,6 +27,7 @@ use echoteam_domain::protocol::{ClientFrame, ServerFrame};
 use futures_util::{SinkExt, StreamExt};
 
 use crate::dispatch;
+use crate::releases::ClientIdentity;
 use crate::http::Authed;
 use crate::rtc;
 use crate::state::AppState;
@@ -156,6 +157,7 @@ async fn run(socket: WebSocket, state: AppState, member_id: String) {
     }
 
     state.hub.unregister_client(conn_id);
+    state.releases.unregister_client(conn_id);
     // 多端登录：只有最后一条连接断开才算下线，否则关掉一个标签页会
     // 把另一端也显示成离线。
     if state.hub.client_count_of(&member_id) == 0 {
@@ -197,6 +199,27 @@ async fn handle_client_frame(
     }
 
     match frame {
+        ClientFrame::ClientHello {
+            version,
+            platform,
+            arch,
+            flavor,
+        } => {
+            // 客户端自报版本：只做登记，不改任何业务状态。登记完立刻查一次——
+            // 客户端不需要"连上后再问一遍有没有更新"。
+            let identity = ClientIdentity {
+                version: version.trim().to_string(),
+                platform: platform.trim().to_lowercase(),
+                arch: arch.trim().to_lowercase(),
+                flavor: flavor
+                    .map(|f| f.trim().to_lowercase())
+                    .filter(|f| !f.is_empty())
+                    .unwrap_or_else(|| "desktop".to_string()),
+            };
+            state.releases.register_client(conn_id, identity);
+            crate::http_updates::notify_conn(state, conn_id);
+            Ok(())
+        }
         ClientFrame::Ping => {
             state.hub.send_to_member(member_id, &ServerFrame::Pong);
             Ok(())

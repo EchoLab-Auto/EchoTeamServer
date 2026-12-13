@@ -8,6 +8,7 @@ use echoteam_domain::{Store, TokenAuthority};
 
 use crate::config::Config;
 use crate::hub::Hub;
+use crate::releases::ReleaseStore;
 
 /// 每个 handler 都拿这一份 `Clone`（内部全是 `Arc` / 廉价复制）。
 #[derive(Clone)]
@@ -21,6 +22,9 @@ pub struct AppState {
     pub uploads_dir: Arc<PathBuf>,
     /// VAPID 密钥；未配置推送时为 `None`（`/api/push/vapid` 会如实汇报）。
     pub vapid: Option<Arc<crate::push::VapidKeys>>,
+    /// 客户端发行清单 + 在线客户端版本登记。`AppState::new` 里按
+    /// `config.releases_path()` 打开，不需要调用方关心。
+    pub releases: Arc<ReleaseStore>,
 }
 
 impl AppState {
@@ -37,6 +41,7 @@ impl AppState {
             protocol_version: echoteam_domain::protocol::PROTOCOL_VERSION,
         };
         let uploads_dir = config.data_dir.join("uploads");
+        let releases = ReleaseStore::open(config.releases_path());
         Self {
             store: Arc::new(store),
             hub: Arc::new(hub),
@@ -45,6 +50,7 @@ impl AppState {
             server: Arc::new(server),
             uploads_dir: Arc::new(uploads_dir),
             vapid: vapid.map(Arc::new),
+            releases: Arc::new(releases),
         }
     }
 }

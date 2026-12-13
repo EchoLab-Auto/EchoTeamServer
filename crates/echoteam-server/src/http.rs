@@ -176,6 +176,8 @@ struct HealthResponse {
     db: bool,
     /// 库文件字节数（内存库为 0）。
     db_bytes: u64,
+    /// 已上报版本号的客户端连接数（不用看日志就知道更新推送有没有对象）。
+    update_clients: usize,
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -188,6 +190,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         protocol_version: state.server.protocol_version,
         db: state.store.ping(),
         db_bytes: state.store.size_bytes(),
+        update_clients: state.releases.online_clients(),
     })
 }
 

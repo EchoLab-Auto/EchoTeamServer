@@ -15,10 +15,12 @@ mod http;
 mod http_admin;
 mod http_channels;
 mod http_media;
+mod http_updates;
 mod hub;
 mod migrate;
 mod permissions;
 mod push;
+mod releases;
 mod rtc;
 mod state;
 mod webhook;
@@ -27,6 +29,10 @@ mod ws_client;
 
 use std::net::SocketAddr;
 
+use axum::extract::Request;
+use axum::http::{header, HeaderValue};
+use axum::middleware::Next;
+use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
 use echoteam_domain::{Store, TokenAuthority};
@@ -154,6 +160,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/ws", get(ws_client::handler))
         .route("/ws/agent", get(ws_agent::handler))
         .merge(http::router())
+        .merge(http_updates::router())
         .layer(TraceLayer::new_for_http())
         .layer(cors)
         // 附件上传走裸 body，放宽默认的 2MB 限制到配置值 + 余量
@@ -168,9 +175,14 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| std::path::PathBuf::from("web/dist"));
     if web_dist.join("index.html").exists() {
         tracing::info!(dir = %web_dist.display(), "托管前端静态资源");
-        router = router.fallback_service(
-            ServeDir::new(&web_dist).fallback(ServeFile::new(web_dist.join("index.html"))),
-        );
+        router = router
+            .fallback_service(
+                ServeDir::new(&web_dist).fallback(ServeFile::new(web_dist.join("index.html"))),
+            )
+            // 缓存策略必须按文件区分，否则「网页自更新」这件事在浏览器形态下
+            // 直接失效：index.html 被缓存住，用户永远拿不到指向新资源的那份
+            // 入口文件，而它引用的旧 js/css 又都是带哈希的老文件。
+            .layer(axum::middleware::from_fn(static_cache_policy));
     } else {
         tracing::info!(dir = %web_dist.display(), "未找到前端构建产物，仅提供 API");
     }
@@ -193,6 +205,29 @@ async fn main() -> anyhow::Result<()> {
     .with_graceful_shutdown(shutdown_signal())
     .await?;
     Ok(())
+}
+
+/// 静态资源的缓存策略：外壳入口禁缓存，带哈希的资源永久缓存。
+///
+/// - `/` 与 `*/index.html`：**不许缓存**。它是唯一「文件名不带内容哈希」的
+///   文件；一旦被中间层或浏览器缓存住，服务端换了前端产物用户也拿不到——
+///   `reload()` 只会重新读同一份旧 HTML。
+/// - `/assets/*`：Vite 产物的文件名里带内容哈希，内容变了名字就变，可以放心
+///   标成 `immutable`，省掉每次打开都重新下载。
+/// - 其余（`/api`、`/ws`、`/releases` 等）：不碰。API 响应自己带语义，
+///   安装包另有一套（下载端点自己声明 `no-store`）。
+async fn static_cache_policy(request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_string();
+    let mut response = next.run(request).await;
+    let value = if path == "/" || path.ends_with("/index.html") {
+        HeaderValue::from_static("no-cache, must-revalidate")
+    } else if path.starts_with("/assets/") {
+        HeaderValue::from_static("public, max-age=31536000, immutable")
+    } else {
+        return response;
+    };
+    response.headers_mut().insert(header::CACHE_CONTROL, value);
+    response
 }
 
 /// 审批超时清扫：pending 太久没人处理时自动拒绝，Agent 才不会被永久挂住。

@@ -32,6 +32,13 @@ pub struct Config {
     /// 不存在就只提供 API。开发期用 vite 代理时不需要它。
     #[serde(default)]
     pub web_dir: Option<PathBuf>,
+    /// 客户端发行包目录（`index.json` + `files/`）。`None` = `<data_dir>/releases`。
+    ///
+    /// 独立成字段的理由：安装包和聊天数据是两种东西——前者几百 MB、备份策略
+    /// 完全不同（数据库要天天备份，安装包丢了重新打包即可），放在同一个目录
+    /// 里迟早有人对误操作。
+    #[serde(default)]
+    pub releases_dir: Option<PathBuf>,
     /// 单个附件上限（字节）。默认 25 MB——与多数 IM 的图片/文档上限同量级。
     pub max_upload_bytes: u64,
     /// 工作区附件总配额（字节）。默认 2 GB。
@@ -80,6 +87,7 @@ impl Default for Config {
                 "null".to_string(),
             ],
             web_dir: None,
+            releases_dir: None,
             max_upload_bytes: 25 * 1024 * 1024,
             workspace_quota_bytes: 2 * 1024 * 1024 * 1024,
             approval_timeout_secs: 600,
@@ -159,6 +167,20 @@ impl Config {
                 Some(PathBuf::from(v))
             };
         }
+        if let Ok(v) = std::env::var("ECHOTEAM_RELEASES_DIR") {
+            self.releases_dir = if v.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(v))
+            };
+        }
+    }
+
+    /// 发行包根目录：`releases_dir` 优先，否则 `<data_dir>/releases`。
+    pub fn releases_path(&self) -> PathBuf {
+        self.releases_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("releases"))
     }
 
     /// SQLite 库路径。
