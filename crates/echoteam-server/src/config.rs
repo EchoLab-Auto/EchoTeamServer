@@ -73,6 +73,11 @@ impl Default for Config {
                 "tauri://localhost".to_string(),
                 "http://tauri.localhost".to_string(),
                 "https://tauri.localhost".to_string(),
+                // 自定义协议页面的 Origin 在某些 WebKit 版本里被序列化成
+                // 字面量 "null"（不透明来源的标准表示）。不放行的话，前端
+                // 拿到的永远是 "Load failed"，而服务端看不到任何请求痕迹。
+                // 代价可接受：鉴权仍靠 Bearer 令牌，CORS 只决定"能不能读响应"。
+                "null".to_string(),
             ],
             web_dir: None,
             max_upload_bytes: 25 * 1024 * 1024,
