@@ -76,6 +76,51 @@ PBKDF2-lite（sha256 迭代 12000 次 + 每用户盐）。迭代次数随记录�
 - Webhook 只允许 http/https，但不做 DNS 解析后的 IP 校验——内网地址仍可被订阅
   （这是刻意的：自建集成常常就在内网）。多租户环境应加 allowlist。
 
+## 部署（常驻服务）
+
+`deploy/install.sh` 一条命令搞定：编译 release → 写配置 → 装 user 级 systemd
+单元 → 启动并自检。不需要 root。
+
+```bash
+deploy/install.sh                                    # 默认 8788 端口
+deploy/install.sh --port 9000                        # 换端口
+deploy/install.sh --web-dir ../EchoTeamClient/dist   # 指定前端产物
+deploy/install.sh --stop                             # 卸载（数据保留）
+```
+
+**为什么用 user 级而不是 system 级**：装 system 级要 root，而 4090 这类共享
+工作站不该为了跑一个后端去改系统服务表。user 级 + `loginctl enable-linger`
+就能做到开机自启、注销后仍在跑。
+
+**幂等**：重复执行只覆盖二进制与单元文件。配置里已有的 `token_secret`、
+VAPID 密钥不会被重写——那两个字段一改，所有人要重新登录、所有推送订阅作废。
+
+| 路径 | 内容 |
+| --- | --- |
+| `$DATA_ROOT/echoteam.config.json` | 实际配置（0600），`$DATA_ROOT` 默认 `~/.local/share/echoteam` |
+| `~/.config/systemd/user/echoteam.service` | 服务单元 |
+| `deploy/echoteam.config.example.json` | 配置模板（字段含义见其 `_comment`） |
+
+### 自检
+
+```bash
+systemctl --user is-active echoteam
+curl -s http://127.0.0.1:8788/api/health
+journalctl --user -u echoteam -f
+```
+
+健康检查返回 `{"ok":true,...,"db":true}` 才算真的起来了：
+`db:false` 表示 SQLite 没打开（通常是 `data_dir` 权限问题）。
+
+### 这台机器上的实际部署
+
+| 项 | 值 |
+| --- | --- |
+| 地址 | `http://192.168.31.151:8788`（局域网） |
+| 数据 | `~/.local/share/echoteam/` |
+| 端口 | 8788（8787 被一个无关的 Python 页面服务占用） |
+| 前端 | 同源托管 `EchoTeamClient/dist`，因此无跨域问题 |
+
 ## 排障
 
 | 现象 | 先看 |
