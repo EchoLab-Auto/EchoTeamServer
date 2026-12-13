@@ -430,6 +430,14 @@ where
                             Ok(AgentOutbound::Message { message }) => {
                                 tracing::debug!(id = %message.id, "旁听消息");
                             }
+                            Ok(AgentOutbound::History { request_id, messages, .. }) => {
+                                // SDK 形态不主动查历史（任务帧已带好上下文）；
+                                // 走到这里说明服务端回了别人发起的查询，记一条便于排查。
+                                tracing::debug!(%request_id, count = messages.len(), "历史响应");
+                            }
+                            Ok(AgentOutbound::Members { request_id, members }) => {
+                                tracing::debug!(%request_id, count = members.len(), "成员响应");
+                            }
                             Ok(AgentOutbound::Error { code, message }) => {
                                 tracing::error!(%code, %message, "服务端错误");
                             }

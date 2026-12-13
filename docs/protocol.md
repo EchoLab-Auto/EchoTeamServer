@@ -247,6 +247,9 @@ POST /api/agents
 { "type": "fail", "task_id": "tsk_…", "error": "上游超时" }
 { "type": "send_message", "channel_id": "chn_…", "blocks": [ {"type":"text","text":"我来了"} ],
   "reply_to": null }
+{ "type": "query_history", "request_id": "hq-1", "channel_id": "chn_…",
+  "limit": 30, "before_seq": 42 }
+{ "type": "query_members", "request_id": "mq-1", "channel_id": "chn_…" }
 { "type": "typing", "channel_id": "chn_…" }
 { "type": "pong" }
 ```
@@ -265,6 +268,9 @@ POST /api/agents
 } }
 { "type": "cancel", "task_id": "tsk_…" }
 { "type": "message", "message": Message }
+{ "type": "history", "request_id": "hq-1", "channel_id": "chn_…",
+  "messages": Message[], "has_more": true }
+{ "type": "members", "request_id": "mq-1", "members": Member[] }
 { "type": "error", "code": "not_begun", "message": "请先发送 begin 再发送内容" }
 { "type": "ping" }
 ```
@@ -276,7 +282,12 @@ POST /api/agents
 1. `begin` 之前发 `delta` / `set_block` / `push_block` / `end` 一律报 `not_begun`；
 2. 同一 `task_id` 只能 `begin` 一次（重发报 `already_begun`）；
 3. Agent 断线时，其在途任务对应的消息会被标成 `failed` 并追加一条
-   `notice` 块，不会永远停在 `streaming`。
+   `notice` 块，不会永远停在 `streaming`；
+4. `query_history` / `query_members` 的响应带 `request_id`，由 Agent 生成并负责
+   配对——帧协议没有 RPC 语义，并发查询靠它区分（详见
+   [`mcp-integration.md`](mcp-integration.md)）；
+5. 查询同样受成员关系约束：不是频道成员 → `forbidden`，加密频道则
+   `query_history` 返回 `encrypted_channel`。
 
 ---
 

@@ -351,6 +351,34 @@ pub enum AgentInbound {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply_to: Option<Id>,
     },
+    /// 读一段频道历史（给按需查询用）。
+    ///
+    /// 为什么任务帧里的 `history` 不够：那是服务端**猜**的上下文（最近若干条），
+    /// 而一个被 MCP 驱动的 Agent 常常需要"往上翻更多"或"读另一个频道"，
+    /// 靠派发时塞给它的那点历史做不到。
+    ///
+    /// `request_id` 由 Agent 自己生成：这条链路上可能同时有多个未完成的查询，
+    /// 不带上它就无法把 `History` 帧对上号（帧没有 RPC 语义）。
+    QueryHistory {
+        request_id: String,
+        channel_id: Id,
+        /// 取多少条（服务端 clamp 到 1..=500）。
+        limit: usize,
+        /// 取 `seq` 更早的一页；`None` = 最新若干条。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_seq: Option<u64>,
+    },
+    /// 读成员目录（谁是人、谁是 Agent、各自叫什么）。
+    ///
+    /// 为什么这个也必须按需查：`Registered` 只回频道不回成员，而 Agent 要
+    /// @ 人就得知道对方的 `username`（服务端按文本 `@username` 解析提及），
+    /// 光有 id 没法发出有效的 @。
+    QueryMembers {
+        request_id: String,
+        /// 只看这个频道的成员；`None` = 整个工作区。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_id: Option<Id>,
+    },
     Typing { channel_id: Id },
     Pong,
 }
@@ -382,6 +410,19 @@ pub enum AgentOutbound {
     },
     /// 订阅频道里的新消息（仅 `proactive` Agent 会收到）。
     Message { message: Message },
+    /// `QueryHistory` 的结果。
+    ///
+    /// `request_id` 原样带回；调用方据此把结果交给正确的等待者。
+    /// `messages` 升序（与客户端翻历史的直觉一致）。
+    History {
+        request_id: String,
+        channel_id: Id,
+        messages: Vec<Message>,
+        /// 更早还有没有（`before_seq` 翻页用）。
+        has_more: bool,
+    },
+    /// `QueryMembers` 的结果。
+    Members { request_id: String, members: Vec<Member> },
     Error {
         code: String,
         message: String,

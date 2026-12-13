@@ -376,6 +376,76 @@ async fn handle_agent_frame(
             dispatch::wake_agents(state, &channel, &message);
             Ok(())
         }
+        AgentInbound::QueryHistory {
+            request_id,
+            channel_id,
+            limit,
+            before_seq,
+        } => {
+            // 能读历史的前提是「在这个频道里」：Agent 令牌只代表它自己，
+            // 不能让一个不在私有频道的 Agent 靠猜 id 把别人的消息读走。
+            let channel = state
+                .store
+                .channel(&channel_id)
+                .ok_or_else(|| err("not_found", "频道不存在"))?;
+            if !channel.member_ids.iter().any(|m| m.as_str() == agent_id) {
+                return Err(err("forbidden", "该 Agent 不是这个频道的成员"));
+            }
+            if channel.encrypted {
+                return Err(err(
+                    "encrypted_channel",
+                    "Agent 不能读加密频道（服务端没有频道密钥）",
+                ));
+            }
+            let (messages, has_more) = state.store.channel_messages(&channel_id, before_seq, limit);
+            // 回帧走 hub 而不是返回给主循环：主循环拿到的是 `Result<(), _>`
+            // （只够发错误帧），而这里的响应要带回 `request_id` 供并发查询配对。
+            let frame = AgentOutbound::History {
+                request_id,
+                channel_id,
+                messages,
+                has_more,
+            };
+            if !state.hub.send_to_agent(agent_id, &frame) {
+                return Err(err("outbox_full", "回传通道已满，请稍后重试"));
+            }
+            Ok(())
+        }
+        AgentInbound::QueryMembers {
+            request_id,
+            channel_id,
+        } => {
+            let me = state
+                .store
+                .member(agent_id)
+                .ok_or_else(|| err("unauthorized", "Agent 不存在"))?;
+            let members = match &channel_id {
+                Some(id) => {
+                    // 非成员不能拿到成员名单：频道成员关系本身就是信息
+                    let channel = state
+                        .store
+                        .channel(id)
+                        .ok_or_else(|| err("not_found", "频道不存在"))?;
+                    if !channel.member_ids.iter().any(|m| m.as_str() == agent_id) {
+                        return Err(err("forbidden", "该 Agent 不是这个频道的成员"));
+                    }
+                    channel
+                        .member_ids
+                        .iter()
+                        .filter_map(|id| state.store.member(id))
+                        .collect::<Vec<_>>()
+                }
+                None => state.store.members_of(&me.workspace_id, true),
+            };
+            let frame = AgentOutbound::Members {
+                request_id,
+                members,
+            };
+            if !state.hub.send_to_agent(agent_id, &frame) {
+                return Err(err("outbox_full", "回传通道已满，请稍后重试"));
+            }
+            Ok(())
+        }
         AgentInbound::Typing { channel_id } => {
             let members = state.store.channel_member_ids(&channel_id);
             let targets: Vec<String> = members.into_iter().filter(|m| m != agent_id).collect();
