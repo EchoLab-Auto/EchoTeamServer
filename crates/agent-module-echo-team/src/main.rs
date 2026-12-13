@@ -1,4 +1,4 @@
-//! `echoteam-mcp`：把 EchoTeam 的频道读写暴露成 MCP 工具。
+//! `agent-module-echo-team`：把 EchoTeam 的频道读写暴露成 MCP 工具。
 //!
 //! # 它解决什么
 //!
@@ -8,7 +8,7 @@
 //! 进程：一侧说 MCP（stdio），另一侧长连 Team 的 `/ws/agent`。
 //!
 //! ```text
-//! echo-agent ──stdio(MCP)──> echoteam-mcp ──ws──> Team /ws/agent ──> 频道
+//! echo-agent ──stdio(MCP)──> agent-module-echo-team ──ws──> Team /ws/agent ──> 频道
 //! ```
 //!
 //! # 配置（环境变量，不是 modules.toml）
@@ -49,7 +49,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let config = config::Config::from_env().context("读取运行参数失败")?;
-    tracing::info!(url = %config.url, "echoteam-mcp 启动");
+    tracing::info!(url = %config.url, "agent-module-echo-team 启动");
 
     let client = client::Client::new(&config);
     // 连接放后台常驻：服务端没起时进程照样活着，工具返回「正在连接」而不是崩溃

@@ -45,7 +45,7 @@ impl ServerHandler for TeamServer {
         capabilities.tools = Some(ToolsCapability::default());
         let mut info = ServerConfig::new(capabilities);
         let mut implementation = Implementation::default();
-        implementation.name = "echoteam-mcp".to_string();
+        implementation.name = "agent-module-echo-team".to_string();
         implementation.version = env!("CARGO_PKG_VERSION").to_string();
         info.server_info = implementation;
         info.instructions = Some(

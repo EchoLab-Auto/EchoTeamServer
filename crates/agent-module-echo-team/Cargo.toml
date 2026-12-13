@@ -1,11 +1,11 @@
 [package]
-name = "echoteam-mcp"
+name = "agent-module-echo-team"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "EchoTeam MCP server：把 Team 的频道读写暴露成 MCP 工具，让 echo-agent 用 Agent 账号操作 Team"
+description = "EchoTeam 频道模块（echo-agent.echo-team）：把 Team 的频道读写暴露成 MCP 工具，让 echo-agent 用 Agent 账号操作 Team"
 
 [dependencies]
 # 协议类型与模型（Block / Message / Member / AgentInbound / AgentOutbound）
@@ -22,5 +22,5 @@ tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
 
 [[bin]]
-name = "echoteam-mcp"
+name = "agent-module-echo-team"
 path = "src/main.rs"

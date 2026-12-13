@@ -1,11 +1,11 @@
-# 让 echo-agent 操作 Team（`echoteam-mcp`）
+# 让 echo-agent 操作 Team（`agent-module-echo-team`）
 
-`echoteam-mcp` 是一个 **MCP server**：对上一侧说 MCP（stdio），对下一侧长连
+`agent-module-echo-team` 是一个 **MCP server**：对上一侧说 MCP（stdio），对下一侧长连
 Team 的 `/ws/agent`。它让 echo-agent 这类支持 MCP 的宿主，用一个 Team 的
 **Agent 账号**读写频道——发消息、翻历史、等被人 @。
 
 ```text
-echo-agent ──stdio(MCP)──> echoteam-mcp ──ws──> Team /ws/agent ──> 频道
+echo-agent ──stdio(MCP)──> agent-module-echo-team ──ws──> Team /ws/agent ──> 频道
 ```
 
 ## 为什么是这个形状
@@ -22,8 +22,8 @@ echo-agent ──stdio(MCP)──> echoteam-mcp ──ws──> Team /ws/agent �
 ## 1. 编译
 
 ```bash
-cargo build --release -p echoteam-mcp
-# 产物：target/release/echoteam-mcp
+cargo build --release -p agent-module-echo-team
+# 产物：target/release/agent-module-echo-team
 ```
 
 ## 2. 准备令牌
@@ -45,15 +45,19 @@ curl -X POST http://127.0.0.1:8787/api/agents \
 
 ```toml
 [[module]]
-id = "team"
+id = "echo-agent.echo-team"
 kind = "stdio"
 name = "EchoTeam"
-command = "/abs/path/to/echoteam-mcp"
+command = "/home/me/.local/libexec/echo-agent-core/modules/agent-module-echo-team/agent-module-echo-team"
 enabled = true
 
 [module.config]
 # 这里通常什么都不用写：参数走环境变量。
 ```
+
+`id` 按框架里同类模块的惯例写 `echo-agent.<名字>`（`checklist` / `prodoc`
+都是这个形状）；它只在本机配置里唯一即可，不影响工具名。工具名由
+`agent-module-mcp` 的 `servers[].name` 决定，形如 `mcp__<server>__<tool>`。
 
 宿主透传环境变量给子进程，所以启动 echo-agent 时带上：
 
@@ -121,16 +125,16 @@ team_send_message(channel_id=…, text=…, reply_to=msg_…)
 | `team_whoami` 报 401 | 令牌无效/已被替换 | 重新取 `agent-token.txt` |
 | 发消息没出现在界面 | 服务端拒绝了 | 调 `team_wait_events` 看有没有 `error` 事件 |
 | `team_read_messages` 报 forbidden | 不是该频道成员 | 用 `team_list_channels` 确认可见范围 |
-| 工具列表里一个都没有 | 宿主握手超时 | `echoteam-mcp` 的 `tools/list` 不碰网络，正常 <10ms；若超时说明进程根本没起来 |
+| 工具列表里一个都没有 | 宿主握手超时 | `agent-module-echo-team` 的 `tools/list` 不碰网络，正常 <10ms；若超时说明进程根本没起来 |
 
 自检脚本（不需要人工点界面）：
 
 ```bash
 # 只验协议层：不起 Team，验证工具表与错误措辞
-python3 scripts/mcp-smoke.py ./target/debug/echoteam-mcp
+python3 scripts/mcp-smoke.py ./target/debug/agent-module-echo-team
 
 # 端到端��需要另有一个 Team 在 127.0.0.1:8799（临时数据目录 + demo agent）
-python3 scripts/mcp-e2e.py ./target/debug/echoteam-mcp
+python3 scripts/mcp-e2e.py ./target/debug/agent-module-echo-team
 ```
 
 ## 7. 协议新增的两个帧

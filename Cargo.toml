@@ -5,7 +5,7 @@ members = [
     "crates/echoteam-server",
     "crates/echoteam-agent-demo",
     "crates/echoteam-agent-sdk",
-    "crates/echoteam-mcp",
+    "crates/agent-module-echo-team",
 ]
 
 [workspace.package]

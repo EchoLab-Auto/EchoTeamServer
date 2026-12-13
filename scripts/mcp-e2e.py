@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""端到端：echoteam-mcp 连真实 Team 服务端，六个工具全跑一遍。
+"""端到端：agent-module-echo-team 连真实 Team 服务端，六个工具全跑一遍。
 
 前提：另有一个 Team 实例在 8799（临时数据目录、开了 demo agent）。
 本脚本负责：起 MCP 子进程 → 走完身份/频道/成员/历史/发消息/等事件，
@@ -14,7 +14,7 @@ import urllib.request
 
 BASE = "http://127.0.0.1:8799"
 WS = "ws://127.0.0.1:8799/ws/agent"
-BIN = sys.argv[1] if len(sys.argv) > 1 else "./target/debug/echoteam-mcp"
+BIN = sys.argv[1] if len(sys.argv) > 1 else "./target/debug/agent-module-echo-team"
 TOKEN = open("/tmp/et-e2e/data/agent-token.txt").read().strip()
 
 failures = []

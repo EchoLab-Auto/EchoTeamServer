@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""echoteam-mcp 的 stdio 协议冒烟测试。
+"""agent-module-echo-team 的 stdio 协议冒烟测试。
 
 不做完整 MCP 客户端：只按行发 JSON-RPC，验证三件事——
 1. 握手能过（宿主 5 秒超时内必须返回）；
@@ -12,7 +12,7 @@ import os
 import subprocess
 import sys
 
-BIN = sys.argv[1] if len(sys.argv) > 1 else "./target/debug/echoteam-mcp"
+BIN = sys.argv[1] if len(sys.argv) > 1 else "./target/debug/agent-module-echo-team"
 # 指向一个关着的端口：验证"连不上也不崩、工具照常可列"
 env = dict(os.environ)
 env["ECHOTEAM_AGENT_TOKEN"] = "atk_smoke_test"
@@ -73,7 +73,9 @@ send(
 resp = recv()
 check("initialize 有 result", resp is not None and "result" in resp, str(resp))
 info = (resp or {}).get("result", {})
-check("serverInfo.name = echoteam-mcp", info.get("serverInfo", {}).get("name") == "echoteam-mcp", str(info.get("serverInfo")))
+check("serverInfo.name = agent-module-echo-team",
+      info.get("serverInfo", {}).get("name") == "agent-module-echo-team",
+      str(info.get("serverInfo")))
 check("声明 tools 能力", "tools" in info.get("capabilities", {}), str(info.get("capabilities")))
 
 send("notifications/initialized", {}, notify=True)
