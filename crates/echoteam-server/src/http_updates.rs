@@ -147,12 +147,18 @@ async fn publish_inner(
     require(state, member, Capability::ManageWorkspace)?;
 
     let platform = req.platform.trim().to_lowercase();
+    /*
+     * android 在列，但它与桌面三端有一处**本质差别**，见 default_kind 的注释：
+     * 桌面端能自己替换文件、自己重启；Android 只能把 APK 交给系统安装器。
+     * 这一差别体现在 kind 上（apk），不体现在 platform 上——所以这里仍然
+     * 让 android 走同一套"登记 → 推送 → 下载 → 校验"的主干。
+     */
     if !matches!(
         platform.as_str(),
-        "windows" | "macos" | "linux" | "web"
+        "windows" | "macos" | "linux" | "android" | "web"
     ) {
         return Err(ApiFailure::bad_request(format!(
-            "platform 只能是 windows / macos / linux / web，收到 {:?}",
+            "platform 只能是 windows / macos / linux / android / web，收到 {:?}",
             req.platform
         )));
     }
@@ -170,9 +176,12 @@ async fn publish_inner(
         .filter(|k| !k.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| default_kind(&platform).to_string());
-    if !matches!(kind.as_str(), "nsis" | "app" | "appimage" | "deb" | "web") {
+    if !matches!(
+        kind.as_str(),
+        "nsis" | "app" | "appimage" | "deb" | "apk" | "web"
+    ) {
         return Err(ApiFailure::bad_request(format!(
-            "kind 只能是 nsis / app / appimage / deb / web，收到 {:?}",
+            "kind 只能是 nsis / app / appimage / deb / apk / web，收到 {:?}",
             kind
         )));
     }
@@ -245,11 +254,16 @@ async fn publish_inner(
     })
 }
 
+/// 平台缺省安装形态。
+///
+/// `android` → `apk`：客户端拿到的字节是一个完整的 APK，交给系统安装器；
+/// 与桌面的 `nsis` / `app` 不同，客户端**不替换自身**，只是把文件递出去。
 fn default_kind(platform: &str) -> &'static str {
     match platform {
         "windows" => "nsis",
         "macos" => "app",
         "linux" => "appimage",
+        "android" => "apk",
         _ => "web",
     }
 }
