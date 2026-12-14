@@ -404,6 +404,11 @@ impl Store {
         // 不补的话老库一升级就在 `SELECT call_id` 处报错——而调用方用 `.ok()`
         // 吞错，症状是"审批永远查不到"。
         ensure_column(&conn, "approvals", "call_id", "TEXT NOT NULL DEFAULT ''")?;
+        // 频道归属团队（2026-12）。漏了这条的后果比上面那条更直接：
+        // `INSERT INTO channels ... team_id` 会当场报
+        // "table channels has no column named team_id"——**建频道直接失败**。
+        // 开发机上一直是新库，测不出来；只有"老库升上来"才会撞上。
+        ensure_column(&conn, "channels", "team_id", "TEXT")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
