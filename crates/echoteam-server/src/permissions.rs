@@ -16,6 +16,7 @@
 //! | --- | :-: | :-: | :-: | :-: |
 //! | 改工作区 / 转移所有权 / 删工作区 | ✓ | | | |
 //! | 管理成员（邀请/移除/改角色） | ✓ | ✓ | | |
+//! | 管理团队（组织的部门树） | ✓ | ✓ | | |
 //! | 管理频道（改名/归档/删） | ✓ | ✓ | | |
 //! | 管理 Webhook / 查看审计 | ✓ | ✓ | | |
 //! | 创建/管理 Agent | ✓ | ✓ | | |
@@ -33,6 +34,8 @@ use crate::state::AppState;
 pub enum Capability {
     ManageWorkspace,
     ManageMembers,
+    /// 管理团队（组织的部门树）：建 / 改名 / 移动 / 删 / 调成员。
+    ManageTeams,
     ManageChannels,
     ManageWebhooks,
     ManageAgents,
@@ -68,6 +71,7 @@ pub fn allow(member: &Member, capability: Capability) -> Allowed {
     let ok = match capability {
         Capability::ManageWorkspace => role == Role::Owner,
         Capability::ManageMembers => role.is_manager(),
+        Capability::ManageTeams => role.is_manager(),
         Capability::ManageChannels => role.is_manager(),
         Capability::ManageWebhooks => role.is_manager(),
         Capability::ManageAgents => role.is_manager(),

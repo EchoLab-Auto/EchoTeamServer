@@ -35,6 +35,7 @@ mod channels;
 mod e2ee;
 mod members;
 mod messages;
+mod teams;
 mod misc;
 mod wake;
 
@@ -45,10 +46,11 @@ pub use misc::{
     ApprovalRecord, ApprovalStatus, AuditEntry, CallRecord, PushSubscriptionRecord, WebhookRecord,
 };
 pub use messages::NewMessage;
+pub use teams::{MemberCount, TeamPatch};
 pub use wake::extract_mentions;
 
 /// 当前 schema 版本。加表/加列时 +1 并在 `migrate` 里补一段。
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -135,6 +137,33 @@ CREATE TABLE IF NOT EXISTS agent_credentials (
   created_at   INTEGER NOT NULL,
   last_seen_at INTEGER
 );
+
+-- ── 团队（组织的基本单位，对齐飞书的「部门」树）──────────────
+--
+-- `parent_id` 自引用：删上级要级联删下级（与飞书一致），级联在
+-- `store/teams.rs` 里递归做，不用 SQL 的 ON DELETE CASCADE——那样删一个
+-- 中间节点会静默删掉整棵子树，而调用方连"删了多少"都拿不到。
+CREATE TABLE IF NOT EXISTS teams (
+  id           TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  parent_id    TEXT REFERENCES teams(id),
+  name         TEXT NOT NULL,
+  description  TEXT NOT NULL DEFAULT '',
+  lead_id      TEXT,
+  position     INTEGER NOT NULL DEFAULT 0,
+  created_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_teams_ws ON teams(workspace_id);
+CREATE INDEX IF NOT EXISTS idx_teams_parent ON teams(parent_id);
+
+-- 成员与团队是**多对多**：飞书里一个人可以同时在多个部门（主部门 + 兼任）。
+CREATE TABLE IF NOT EXISTS team_members (
+  team_id    TEXT NOT NULL REFERENCES teams(id),
+  member_id  TEXT NOT NULL REFERENCES members(id),
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (team_id, member_id)
+);
+CREATE INDEX IF NOT EXISTS idx_team_members_member ON team_members(member_id);
 
 -- ── 频道 ─────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS channels (

@@ -37,6 +37,7 @@ pub fn router() -> Router<AppState> {
         .merge(crate::http_channels::router())
         .merge(crate::http_media::router())
         .merge(crate::http_admin::router())
+        .merge(crate::http_teams::router())
 }
 
 // ─────────────────────────── 错误形状 ───────────────────────────

@@ -510,6 +510,66 @@ pub struct Workspace {
     pub created_at: i64,
 }
 
+// ─────────────────────────── 团队（组织的基本单位）───────────────────────────
+
+/// 团队：组织内的**树形**分组，对齐飞书的「部门」。
+///
+/// ## 为什么是树，而不是扁平标签
+///
+/// 飞书的组织模型就是部门树：可无限嵌套，成员既能挂在叶子也能挂在中间层，
+/// 每个部门有负责人。扁平标签表达不了"研发中心 > 后端组"这种归属——而只要
+/// 支持一层父子，任意深度就顺带支持了（递归而已）。
+///
+/// ## 与 `Channel` 的关系：无关
+///
+/// 飞书里「部门」和「群」是两套东西：部门决定组织归属与审批链，群决定谁在
+/// 哪个会话里说话。这里照抄这条边界——频道不看团队，团队不改频道可见性。
+/// 将来若要做"频道按团队收窄可见范围"，那是一次独立的权限变更，不该混在
+/// 建模阶段偷偷生效。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Team {
+    pub id: Id,
+    pub workspace_id: Id,
+    /// 上级团队；`None` = 组织直属的顶层团队。
+    ///
+    /// 用 `Option` 而不是"根节点指向自己"：后者会让每个递归都要判一次
+    /// 自我指向，而"没有上级"本来就是 `None` 的语义。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<Id>,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// 团队负责人（飞书的「部门负责人」）。
+    ///
+    /// **不强制**是团队成员：飞书允许负责人不在本部门。硬约束成"必须是成员"
+    /// 会在换岗时逼出一个无意义的两步操作（先加人、再付责）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_id: Option<Id>,
+    /// 同级排序（小的在前）。飞书后台可拖拽排序；这里先只保证顺序稳定。
+    #[serde(default)]
+    pub position: i32,
+    pub created_at: i64,
+}
+
+impl Team {
+    pub fn new(workspace_id: &str, name: &str, parent_id: Option<Id>) -> Self {
+        Self {
+            id: mint("tem"),
+            workspace_id: workspace_id.to_string(),
+            parent_id,
+            name: name.to_string(),
+            description: String::new(),
+            lead_id: None,
+            position: 0,
+            created_at: now_millis(),
+        }
+    }
+
+    pub fn is_root(&self) -> bool {
+        self.parent_id.is_none()
+    }
+}
+
 // ─────────────────────────── 凭证 ───────────────────────────
 
 /// 人类账号的密码材料（PBKDF2-lite；M2 换 argon2id）。

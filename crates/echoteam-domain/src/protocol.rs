@@ -482,6 +482,26 @@ pub enum TriggerKind {
 
 // ═══════════════════════ HTTP DTO ═══════════════════════
 
+/// 一个团队在界面上的完整样子。
+///
+/// 服务端把"树结构 + 成员数 + 负责人"组装好再发，而不是让前端拿 `Team` 原样
+/// 去补：负责人要显示成名字、成员数要现算，这些都得读库，前端做不了。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamView {
+    pub id: Id,
+    pub parent_id: Option<Id>,
+    pub name: String,
+    pub description: String,
+    /// 同级排序（小的在前）。
+    pub position: i32,
+    /// 负责人（已解析成成员档案，前端直接显示 `display_name`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<Member>,
+    /// **直接**成员数（不含子团队，与飞书的部门人数口径一致）。
+    pub member_count: usize,
+    pub created_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoginRequest {
     pub username: String,
