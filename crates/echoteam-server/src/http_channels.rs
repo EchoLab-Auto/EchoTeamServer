@@ -25,6 +25,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/channels", get(list_channels).post(create_channel))
         .route("/api/channels/{id}", patch(update_channel).delete(remove_channel))
         .route("/api/channels/{id}/members", post(add_channel_members))
+        .route("/api/channels/{id}/sync-team", post(sync_team))
         .route(
             "/api/channels/{id}/members/{member_id}",
             delete(remove_channel_member),
@@ -193,6 +194,21 @@ struct UpdateChannelRequest {
     pinned: Option<bool>,
     #[serde(default)]
     archived: Option<bool>,
+    /// 归属团队。缺键 = 不改；`null` = 取消归属；字符串 = 挂到该团队。
+    ///
+    /// 与 `PATCH /api/teams` 的 `parent_id` 同一个形状（`Option<Option<T>>`）：
+    /// 否则"取消归属"这个动作在 JSON 上无法表达。
+    #[serde(default, deserialize_with = "double_option")]
+    team_id: Option<Option<String>>,
+}
+
+/// 区分"字段没出现"与"字段是 null"（见 `team_id` 的注释）。
+fn double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 async fn update_channel(
@@ -204,7 +220,8 @@ async fn update_channel(
     let mut channel = channel_for_read(&state, &member, &path_param(Path(id), "频道 id")?)?;
     // 改名/归档需要管理权限；置顶是个人偏好，任何成员都能改（但不落库到全局，
     // 这里为了简单存到频道上——多租户置顶是 M5 的事）
-    let structural = req.name.is_some() || req.archived.is_some();
+    // 归属团队也是结构性改动（影响"这个频道属于哪条产线"的对外含义）
+    let structural = req.name.is_some() || req.archived.is_some() || req.team_id.is_some();
     if structural && !member.role.is_manager() {
         return Err(ApiFailure::forbidden("只有管理员可以改名或归档频道"));
     }
@@ -219,6 +236,22 @@ async fn update_channel(
     }
     if let Some(archived) = req.archived {
         channel.archived = archived;
+    }
+    if let Some(team_id) = req.team_id {
+        match team_id {
+            None => channel.team_id = None,
+            Some(id) => {
+                // 团队必须存在且同组织——否则一个手滑的 id 会让频道挂到别家的树上
+                let team = state
+                    .store
+                    .team(&id)
+                    .ok_or_else(|| ApiFailure::not_found("团队不存在"))?;
+                if team.workspace_id != channel.workspace_id {
+                    return Err(ApiFailure::bad_request("团队不属于本组织"));
+                }
+                channel.team_id = Some(id);
+            }
+        }
     }
     state.store.update_channel(&channel)?;
     state
@@ -258,6 +291,66 @@ async fn remove_channel(
 #[derive(Deserialize)]
 struct ChannelMembersRequest {
     member_ids: Vec<String>,
+}
+
+/// 把频道的归属团队的成员**一次性**加进来。
+///
+/// 这不是同步机制：只在用户点的时候跑一次，之后两边各自演化。也没有反向操作
+/// （按团队清理频道成员）——"顺手帮你删人"是权限事故的高发形式。
+///
+/// 只对私有频道有意义：公开频道本来就全员可见，加成员等于什么都不做。所以
+/// 这种情况直接报错而不是静默成功——让调用方知道自己的动作没意义。
+async fn sync_team(
+    State(state): State<AppState>,
+    Authed { member }: Authed,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiFailure> {
+    let id = path_param(Path(id), "频道 id")?;
+    let channel = channel_for_read(&state, &member, &id)?;
+
+    if !member.role.is_manager() && !channel.member_ids.contains(&member.id) {
+        return Err(ApiFailure::forbidden("只有频道成员可以拉人"));
+    }
+    if channel.kind == ChannelKind::Public {
+        return Err(ApiFailure::bad_request(
+            "公开频道对全员可见，无需按团队同步成员",
+        ));
+    }
+    let Some(team_id) = channel.team_id.clone() else {
+        return Err(ApiFailure::bad_request(
+            "这个频道还没有归属团队，先在频道设置里选一个",
+        ));
+    };
+    if channel.encrypted {
+        // 加密频道的成员加入要过 `allow_join_encrypted`（Agent 不得加入）。
+        // 批量同步绕过了逐人校验，所以整条路直接拒掉，而不是"跳过不该加的"——
+        // 后者会让用户以为全同步了。
+        return Err(ApiFailure::bad_request(
+            "加密频道不支持按团队批量同步成员（成员需要逐人确认）",
+        ));
+    }
+
+    let added = state
+        .store
+        .sync_team_into_channel(&channel.id, &team_id)
+        .map_err(|error| ApiFailure::bad_request(error.to_string()))?;
+
+    let fresh = state
+        .store
+        .channel(&channel.id)
+        .ok_or_else(|| ApiFailure::not_found("频道不存在"))?;
+    // 广播频道变更，让成员列表在别人那儿也刷新
+    state
+        .hub
+        .broadcast(&echoteam_domain::ServerFrame::ChannelChanged {
+            channel: fresh,
+        });
+
+    Ok(Json(serde_json::json!({
+        "added": added.len(),
+        // 只有 id，没有档案：前端本来就有成员表，再带一份档案是重复
+        "member_ids": added,
+    })))
 }
 
 async fn add_channel_members(

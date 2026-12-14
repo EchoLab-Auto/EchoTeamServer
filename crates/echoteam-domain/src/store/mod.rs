@@ -52,7 +52,7 @@ pub use teams::{MemberCount, TeamPatch};
 pub use wake::extract_mentions;
 
 /// 当前 schema 版本。加表/加列时 +1 并在 `migrate` 里补一段。
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -200,7 +200,9 @@ CREATE TABLE IF NOT EXISTS channels (
   archived        INTEGER NOT NULL DEFAULT 0,
   created_at      INTEGER NOT NULL,
   last_message_at INTEGER NOT NULL,
-  last_seq        INTEGER NOT NULL DEFAULT 0
+  last_seq        INTEGER NOT NULL DEFAULT 0,
+  -- 归属团队：只是标签，不参与可见性判定（理由见 `model::Channel::team_id`）
+  team_id         TEXT REFERENCES teams(id)
 );
 CREATE INDEX IF NOT EXISTS idx_channels_ws ON channels(workspace_id);
 

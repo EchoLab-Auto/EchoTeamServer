@@ -11,7 +11,7 @@ use crate::model::{Channel, ChannelKind};
 use super::{Store, StoreError};
 
 const CHANNEL_COLS: &str = "id, workspace_id, name, topic, kind, encrypted, pinned, archived, \
-                            created_at, last_message_at, last_seq";
+                            created_at, last_message_at, last_seq, team_id";
 
 fn map_channel(row: &Row<'_>) -> Result<Channel, StoreError> {
     let kind: String = row.get(4)?;
@@ -32,6 +32,7 @@ fn map_channel(row: &Row<'_>) -> Result<Channel, StoreError> {
         created_at: row.get(8)?,
         last_message_at: row.get(9)?,
         last_seq: row.get::<_, i64>(10)? as u64,
+        team_id: row.get(11)?,
     })
 }
 
@@ -161,8 +162,8 @@ impl Store {
         self.tx(|tx| {
             tx.execute(
                 "INSERT INTO channels (id, workspace_id, name, topic, kind, encrypted, pinned, \
-                 archived, created_at, last_message_at, last_seq) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                 archived, created_at, last_message_at, last_seq, team_id) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                 rusqlite::params![
                     channel_for_tx.id,
                     channel_for_tx.workspace_id,
@@ -175,6 +176,7 @@ impl Store {
                     channel_for_tx.created_at,
                     channel_for_tx.last_message_at,
                     channel_for_tx.last_seq as i64,
+                    channel_for_tx.team_id,
                 ],
             )?;
             let now = now_millis();
@@ -235,8 +237,8 @@ impl Store {
     pub fn update_channel(&self, channel: &Channel) -> Result<(), StoreError> {
         let conn = self.conn();
         let changed = conn.execute(
-            "UPDATE channels SET name=?2, topic=?3, pinned=?4, archived=?5, encrypted=?6 \
-             WHERE id=?1",
+            "UPDATE channels SET name=?2, topic=?3, pinned=?4, archived=?5, encrypted=?6, \
+             team_id=?7 WHERE id=?1",
             rusqlite::params![
                 channel.id,
                 channel.name,
@@ -244,12 +246,60 @@ impl Store {
                 channel.pinned as i64,
                 channel.archived as i64,
                 channel.encrypted as i64,
+                channel.team_id,
             ],
         )?;
         if changed == 0 {
             return Err(StoreError::NotFound(format!("频道 {}", channel.id)));
         }
         Ok(())
+    }
+
+    /// 某团队名下的频道（含归档，管理面要看全）。
+    pub fn channels_of_team(&self, team_id: &str) -> Vec<Channel> {
+        let mut list = self
+            .query_all(
+                &format!(
+                    "SELECT {CHANNEL_COLS} FROM channels WHERE team_id = ?1 ORDER BY created_at"
+                ),
+                [team_id],
+                map_channel,
+            )
+            .unwrap_or_default();
+        for ch in list.iter_mut() {
+            ch.member_ids = self.channel_member_ids(&ch.id);
+        }
+        list
+    }
+
+    /// 把团队成员一次性加进频道，返回**新加入**的成员 id。
+    ///
+    /// 这是频道与团队之间唯一的写联动，而且是**用户手动触发的一次性动作**，
+    /// 不是同步机制——之后两边各自演化（理由见 `model::Channel::team_id`）。
+    ///
+    /// 只加不删：已经手工加进频道的非团队成员不会被踢走。反向操作（按团队
+    /// 清理频道成员）留给人自己决定——"顺手帮你删人"是权限事故的高发形式。
+    pub fn sync_team_into_channel(
+        &self,
+        channel_id: &str,
+        team_id: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let existing: std::collections::HashSet<String> =
+            self.channel_member_ids(channel_id).into_iter().collect();
+        let mut added = Vec::new();
+        let now = now_millis();
+        for member_id in self.team_member_ids(team_id) {
+            if existing.contains(&member_id) {
+                continue;
+            }
+            self.conn().execute(
+                "INSERT OR IGNORE INTO channel_members (channel_id, member_id, joined_at) \
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![channel_id, member_id, now],
+            ).map(|_| ())?;
+            added.push(member_id);
+        }
+        Ok(added)
     }
 
     /// 删除频道及其成员关系、读游标、密钥。
