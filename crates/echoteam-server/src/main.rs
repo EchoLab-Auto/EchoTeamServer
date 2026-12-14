@@ -14,6 +14,7 @@ mod dispatch;
 mod http;
 mod http_admin;
 mod http_channels;
+mod http_groups;
 mod http_media;
 mod http_teams;
 mod http_updates;

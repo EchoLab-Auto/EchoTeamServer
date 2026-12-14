@@ -34,6 +34,7 @@ mod attachments;
 mod channels;
 mod e2ee;
 mod members;
+mod groups;
 mod messages;
 mod teams;
 mod misc;
@@ -46,11 +47,12 @@ pub use misc::{
     ApprovalRecord, ApprovalStatus, AuditEntry, CallRecord, PushSubscriptionRecord, WebhookRecord,
 };
 pub use messages::NewMessage;
+pub use groups::GroupMemberCount;
 pub use teams::{MemberCount, TeamPatch};
 pub use wake::extract_mentions;
 
 /// 当前 schema 版本。加表/加列时 +1 并在 `migrate` 里补一段。
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -164,6 +166,27 @@ CREATE TABLE IF NOT EXISTS team_members (
   PRIMARY KEY (team_id, member_id)
 );
 CREATE INDEX IF NOT EXISTS idx_team_members_member ON team_members(member_id);
+
+-- ── 用户组（跨部门的扁平集合，对齐飞书的「用户组」）────────────
+--
+-- 与 `teams` 是**两套东西**：团队是组织归属的树，用户组是批量授权/通知的
+-- 扁平对象。合并成一套会得到一个永远用不到层级的分组。
+CREATE TABLE IF NOT EXISTS groups (
+  id           TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  name         TEXT NOT NULL,
+  description  TEXT NOT NULL DEFAULT '',
+  created_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_groups_ws ON groups(workspace_id);
+
+CREATE TABLE IF NOT EXISTS group_members (
+  group_id   TEXT NOT NULL REFERENCES groups(id),
+  member_id  TEXT NOT NULL REFERENCES members(id),
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (group_id, member_id)
+);
+CREATE INDEX IF NOT EXISTS idx_group_members_member ON group_members(member_id);
 
 -- ── 频道 ─────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS channels (

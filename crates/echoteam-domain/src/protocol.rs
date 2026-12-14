@@ -502,6 +502,19 @@ pub struct TeamView {
     pub created_at: i64,
 }
 
+/// 一个用户组在界面上的样子。
+///
+/// 与 [`TeamView`] 刻意不同：没有 `parent_id`、没有 `lead`。加一个永远为
+/// `null` 的字段只会让调用方去猜"它是不是偶尔会有值"。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupView {
+    pub id: Id,
+    pub name: String,
+    pub description: String,
+    pub member_count: usize,
+    pub created_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoginRequest {
     pub username: String,

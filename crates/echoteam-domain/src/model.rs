@@ -570,6 +570,45 @@ impl Team {
     }
 }
 
+// ─────────────────────────── 用户组（跨部门的扁平集合）───────────────────────────
+
+/// 用户组：一批成员的**扁平**集合，对齐飞书的「用户组」。
+///
+/// ## 与「团队」的区别不是可选的
+///
+/// | | 团队（部门） | 用户组 |
+/// |---|---|---|
+/// | 形状 | 树（有上级、有负责人） | 扁平（无层级） |
+/// | 语义 | **组织归属**：这个人属于哪条产线 | **批量对象**：这批人一起被授权/通知 |
+/// | 能跨部门 | 不能（挂在树上） | 能，本来就是它的用途 |
+///
+/// 所以两套表、两套 API——把它们合并成"带 `parent_id` 的组"会得到一个
+/// 永远不会用到层级的分组，而层级字段又会诱导用户去用。
+///
+/// 飞书里用户组的典型用途是：给"值班组"一次性开某个文档权限，而不必把
+/// 值班的五六个人从各自的部门里挪出来。这也是这里唯一预留的用途。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserGroup {
+    pub id: Id,
+    pub workspace_id: Id,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub created_at: i64,
+}
+
+impl UserGroup {
+    pub fn new(workspace_id: &str, name: &str) -> Self {
+        Self {
+            id: mint("grp"),
+            workspace_id: workspace_id.to_string(),
+            name: name.to_string(),
+            description: String::new(),
+            created_at: now_millis(),
+        }
+    }
+}
+
 // ─────────────────────────── 凭证 ───────────────────────────
 
 /// 人类账号的密码材料（PBKDF2-lite；M2 换 argon2id）。
