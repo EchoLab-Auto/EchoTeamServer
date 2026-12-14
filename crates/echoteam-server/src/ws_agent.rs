@@ -337,7 +337,7 @@ async fn handle_agent_frame(
                     "Agent 不能向加密频道发言（没有频道密钥）",
                 ));
             }
-            crate::permissions::allow_post_channel(&member, &channel)
+            crate::permissions::allow_post_channel(&state, &member, &channel)
                 .map_err(|d| err(d.code, d.message))?;
             let mentions = state.store.resolve_mentions(&channel.workspace_id, &blocks);
             let depth = match &reply_to {

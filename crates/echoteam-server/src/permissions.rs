@@ -25,7 +25,7 @@
 //!
 //! ¹ 访客只能在**被邀请的频道**里发言；公开频道对访客只读。
 
-use echoteam_domain::model::{Channel, ChannelKind, Member, MemberKind, Role};
+use echoteam_domain::model::{Channel, Member, MemberKind, Role};
 
 use crate::state::AppState;
 
@@ -94,46 +94,33 @@ pub fn allow(member: &Member, capability: Capability) -> Allowed {
 
 /// 能否读某频道。
 ///
-/// 与 `Store::visible_channels` 保持一致（那是列表口径，这是单条口径）：
-/// 公开频道全员可读；私有/DM 必须是成员。**Agent 不得进入加密频道**——
-/// 服务端没有频道密钥，让 Agent 进去只会得到一堆无法解读的密文。
-pub fn allow_read_channel(member: &Member, channel: &Channel) -> Allowed {
-    if member.disabled {
-        return Err(Denied::new("account_disabled", "该账号已被停用"));
-    }
-    if channel.archived && !member.role.is_manager() {
-        return Err(Denied::new("archived", "该频道已归档"));
-    }
-    match channel.kind {
-        ChannelKind::Public => Ok(()),
-        ChannelKind::Private | ChannelKind::Dm => {
-            if channel
-                .member_ids
-                .iter()
-                .any(|id| id == &member.id)
-            {
-                Ok(())
-            } else {
-                Err(Denied::new("not_member", "你不在该频道中"))
-            }
-        }
-    }
+/// **委托给 `Store::check_read`**——那是唯一实现。这里只做两件事：
+/// 拿到 `AppState` 里的 store、把 `Denial` 翻译成上层的拒绝类型。
+///
+/// 为什么不再自己判一遍：这个能力原先有两份规则（SQL 列表口径 + 这里的
+/// 单条口径），必须永远一致，而**不一致的方向是泄露**。引入授权维度后两份
+/// 同时改对的可能性太低，所以规则收进 store，这里只负责调用。
+pub fn allow_read_channel(state: &AppState, member: &Member, channel: &Channel) -> Allowed {
+    state
+        .store
+        .check_read(member, channel)
+        .map_err(|denial| Denied::new(denial.code, denial.message))
 }
 
-/// 能否在某频道发言。
-pub fn allow_post_channel(member: &Member, channel: &Channel) -> Allowed {
-    allow_read_channel(member, channel)?;
-    if channel.archived {
-        return Err(Denied::new("archived", "频道已归档，无法发言"));
-    }
-    // 访客：只能在自己被邀请的频道里发言（公开频道对访客只读）
-    if member.role == Role::Guest && channel.kind == ChannelKind::Public {
-        return Err(Denied::new(
-            "guest_readonly",
-            "访客不能在公开频道发言，请使用被邀请的频道",
-        ));
-    }
-    Ok(())
+/// 能否在某频道发言。同样委托给 `Store::check_post`。
+pub fn allow_post_channel(state: &AppState, member: &Member, channel: &Channel) -> Allowed {
+    state
+        .store
+        .check_post(member, channel)
+        .map_err(|denial| Denied::new(denial.code, denial.message))
+}
+
+/// 能否改这个频道的设置（改名 / 主题 / 归档 / 归属团队 / 只读 / 授权）。
+pub fn allow_manage_channel(state: &AppState, member: &Member, channel: &Channel) -> Allowed {
+    state
+        .store
+        .check_manage_channel(member, channel)
+        .map_err(|denial| Denied::new(denial.code, denial.message))
 }
 
 /// 能否把某成员加进加密频道（Agent 与访客都不行）。
@@ -178,20 +165,20 @@ pub fn ensure_workspace(member: &Member, workspace_id: &str) -> Allowed {
 
 #[cfg(test)]
 mod tests {
+    //! 这里只测**不依赖 store** 的判定（角色矩阵 / 加密准入 / 跨工作区）。
+    //!
+    //! 频道可见性与发言权的用例搬去了 `echoteam-domain` 的
+    //! `store/grants.rs`——那边是唯一实现，在那儿测才不会"测的是副本"。
+    //! 这一层现在只剩三行委托，单独为它写测试等于测 `map_err`。
+
     use super::*;
-    use echoteam_domain::model::{ChannelKind, Member};
+    use echoteam_domain::model::{Member, MemberKind};
 
     fn member(role: Role, kind: MemberKind) -> Member {
         Member::new_human("u", "U")
             .in_workspace("ws_1")
             .with_role(role)
             .with_kind(kind)
-    }
-
-    fn channel(kind: ChannelKind, members: &[&str]) -> Channel {
-        let mut ch = Channel::new("c", kind, members.iter().map(|s| s.to_string()).collect());
-        ch.workspace_id = "ws_1".into();
-        ch
     }
 
     #[test]
@@ -210,6 +197,9 @@ mod tests {
         assert!(allow(&guest, Capability::UploadAttachment).is_err());
         assert!(allow(&plain, Capability::ViewAudit).is_err());
         assert!(allow(&admin, Capability::ViewAudit).is_ok());
+        // 团队管理与成员管理同档（owner/admin）
+        assert!(allow(&admin, Capability::ManageTeams).is_ok());
+        assert!(allow(&plain, Capability::ManageTeams).is_err());
     }
 
     #[test]
@@ -217,44 +207,6 @@ mod tests {
         let mut m = member(Role::Owner, MemberKind::Human);
         m.disabled = true;
         assert!(allow(&m, Capability::ManageWorkspace).is_err());
-        let public = channel(ChannelKind::Public, &[]);
-        assert!(allow_read_channel(&m, &public).is_err());
-    }
-
-    #[test]
-    fn public_channel_readable_by_all_but_guest_cannot_post() {
-        let public = channel(ChannelKind::Public, &["someone_else"]);
-        let plain = member(Role::Member, MemberKind::Human);
-        let guest = member(Role::Guest, MemberKind::Human);
-        assert!(allow_read_channel(&plain, &public).is_ok());
-        assert!(allow_post_channel(&plain, &public).is_ok());
-        assert!(allow_read_channel(&guest, &public).is_ok());
-        assert_eq!(
-            allow_post_channel(&guest, &public).unwrap_err().code,
-            "guest_readonly"
-        );
-    }
-
-    #[test]
-    fn private_channel_requires_membership() {
-        let m = member(Role::Member, MemberKind::Human);
-        let insider = channel(ChannelKind::Private, &[m.id.as_str()]);
-        let outsider = channel(ChannelKind::Private, &["usr_other"]);
-        assert!(allow_read_channel(&m, &insider).is_ok());
-        assert_eq!(
-            allow_read_channel(&m, &outsider).unwrap_err().code,
-            "not_member"
-        );
-    }
-
-    #[test]
-    fn archived_channel_hidden_from_non_managers() {
-        let m = member(Role::Member, MemberKind::Human);
-        let mut ch = channel(ChannelKind::Public, &[]);
-        ch.archived = true;
-        assert_eq!(allow_read_channel(&m, &ch).unwrap_err().code, "archived");
-        let admin = member(Role::Admin, MemberKind::Human);
-        assert!(allow_read_channel(&admin, &ch).is_ok());
     }
 
     #[test]

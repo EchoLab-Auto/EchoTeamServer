@@ -33,6 +33,7 @@ use rusqlite::Connection;
 mod attachments;
 mod channels;
 mod e2ee;
+mod grants;
 mod members;
 mod groups;
 mod messages;
@@ -47,12 +48,13 @@ pub use misc::{
     ApprovalRecord, ApprovalStatus, AuditEntry, CallRecord, PushSubscriptionRecord, WebhookRecord,
 };
 pub use messages::NewMessage;
+pub use grants::Denial;
 pub use groups::GroupMemberCount;
 pub use teams::{MemberCount, TeamPatch};
 pub use wake::extract_mentions;
 
 /// 当前 schema 版本。加表/加列时 +1 并在 `migrate` 里补一段。
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -202,7 +204,9 @@ CREATE TABLE IF NOT EXISTS channels (
   last_message_at INTEGER NOT NULL,
   last_seq        INTEGER NOT NULL DEFAULT 0,
   -- 归属团队：只是标签，不参与可见性判定（理由见 `model::Channel::team_id`）
-  team_id         TEXT REFERENCES teams(id)
+  team_id         TEXT REFERENCES teams(id),
+  -- 只读频道：在频道内**能读不能发**。默认 0 = 现状（成员都能发）。
+  readonly        INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_channels_ws ON channels(workspace_id);
 
@@ -213,6 +217,33 @@ CREATE TABLE IF NOT EXISTS channel_members (
   PRIMARY KEY (channel_id, member_id)
 );
 CREATE INDEX IF NOT EXISTS idx_channel_members_member ON channel_members(member_id);
+
+-- ── 频道授权（谁能看 / 谁能管）──────────────────────────────
+--
+-- 与 `channel_members` 的分工：
+--
+-- | | `channel_members` | `channel_grants` |
+-- |---|---|---|
+-- | 语义 | 「我在这个频道里」（会话成员） | 「这批人被允许看」 |
+-- | 主体 | 只能是成员 | 成员 / 团队 / 用户组 |
+-- | 作用 | 读（+ 默认发） | 读 / 写 / 管 |
+--
+-- 两者是**并集**，不是替代：现有成员一个都不动（那是破坏性权限收缩），
+-- 授权只是额外放行。加团队/用户组授权意味着"组织变动时权限自动跟随"——
+-- 这也正是用户组存在的第一个真实用途。
+--
+-- `permission` 用 'read' / 'write' / 'manage' 三档，其中 manage ⊃ write ⊃ read
+-- （判定时按包含关系展开，而不是三行独立记录）。
+CREATE TABLE IF NOT EXISTS channel_grants (
+  channel_id   TEXT NOT NULL REFERENCES channels(id),
+  subject_kind TEXT NOT NULL,
+  subject_id   TEXT NOT NULL,
+  permission   TEXT NOT NULL,
+  granted_at   INTEGER NOT NULL,
+  PRIMARY KEY (channel_id, subject_kind, subject_id, permission)
+);
+CREATE INDEX IF NOT EXISTS idx_channel_grants_subject ON channel_grants(subject_kind, subject_id);
+CREATE INDEX IF NOT EXISTS idx_channel_grants_channel ON channel_grants(channel_id);
 
 -- ── 消息 ─────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS messages (
@@ -409,6 +440,10 @@ impl Store {
         // "table channels has no column named team_id"——**建频道直接失败**。
         // 开发机上一直是新库，测不出来；只有"老库升上来"才会撞上。
         ensure_column(&conn, "channels", "team_id", "TEXT")?;
+        // 只读频道（2026-12）。同一类坑的第二个实例：漏了就是
+        // `INSERT INTO channels ... readonly` 当场报错、**建频道直接失败**。
+        // 默认 0 = 现状，老库升上来行为不变。
+        ensure_column(&conn, "channels", "readonly", "INTEGER NOT NULL DEFAULT 0")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;

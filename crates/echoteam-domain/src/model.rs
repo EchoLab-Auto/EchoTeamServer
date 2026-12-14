@@ -299,6 +299,13 @@ pub struct Channel {
     /// /api/channels/{id}/sync-team`）。之后两边各自演化，谁也不隐式改谁。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_id: Option<Id>,
+    /// 只读频道：在该频道里能读不能发。
+    ///
+    /// 与角色无关的**频道级**开关（公告、发布说明这类）。管理员不受它约束
+    /// ——否则公告频道发错一条就再也改不掉，只能删消息重发。
+    /// 默认 `false` = 现状（是成员就能发）。
+    #[serde(default)]
+    pub readonly: bool,
 }
 
 impl Channel {
@@ -318,6 +325,7 @@ impl Channel {
             last_message_at: now,
             last_seq: 0,
             team_id: None,
+            readonly: false,
         }
     }
 
@@ -587,6 +595,86 @@ impl Team {
     pub fn is_root(&self) -> bool {
         self.parent_id.is_none()
     }
+}
+
+// ─────────────────────────── 频道授权 ───────────────────────────
+
+/// 授权主体：谁能被授予频道权限。
+///
+/// 三种主体共用一张表而不是三张：判定逻辑完全一样（都是"这个成员在不在
+/// 这个主体里"），拆表只会让 `can_read` 里出现三个结构相同的分支。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantSubject {
+    /// 单个成员（与「在频道里」的区别：授权不需要是会话成员）。
+    Member,
+    /// 整个团队（组织部门树上的一个节点，**不含子团队**）。
+    Team,
+    /// 整个用户组。
+    Group,
+}
+
+impl GrantSubject {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GrantSubject::Member => "member",
+            GrantSubject::Team => "team",
+            GrantSubject::Group => "group",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "member" => Some(GrantSubject::Member),
+            "team" => Some(GrantSubject::Team),
+            "group" => Some(GrantSubject::Group),
+            _ => None,
+        }
+    }
+}
+
+/// 频道权限档位。
+///
+/// **包含关系**：`Manage ⊇ Write ⊇ Read`。判定时按包含展开，所以给一个人
+/// `manage` 就同时给了他读和写——不需要三行记录。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelPermission {
+    /// 能读（看历史、搜索命中、事件推送）。
+    Read,
+    /// 能读 + 能发。
+    Write,
+    /// 能读能发 + 能改频道设置、能管授权。
+    Manage,
+}
+
+impl ChannelPermission {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChannelPermission::Read => "read",
+            ChannelPermission::Write => "write",
+            ChannelPermission::Manage => "manage",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "read" => Some(ChannelPermission::Read),
+            "write" => Some(ChannelPermission::Write),
+            "manage" => Some(ChannelPermission::Manage),
+            _ => None,
+        }
+    }
+}
+
+/// 一条授权记录（对外形状；判定不需要它，管理面需要）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelGrant {
+    pub channel_id: Id,
+    pub subject: GrantSubject,
+    pub subject_id: Id,
+    pub permission: ChannelPermission,
+    pub granted_at: i64,
 }
 
 // ─────────────────────────── 用户组（跨部门的扁平集合）───────────────────────────

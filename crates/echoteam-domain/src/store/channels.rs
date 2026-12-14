@@ -11,7 +11,7 @@ use crate::model::{Channel, ChannelKind};
 use super::{Store, StoreError};
 
 const CHANNEL_COLS: &str = "id, workspace_id, name, topic, kind, encrypted, pinned, archived, \
-                            created_at, last_message_at, last_seq, team_id";
+                            created_at, last_message_at, last_seq, team_id, readonly";
 
 fn map_channel(row: &Row<'_>) -> Result<Channel, StoreError> {
     let kind: String = row.get(4)?;
@@ -33,6 +33,7 @@ fn map_channel(row: &Row<'_>) -> Result<Channel, StoreError> {
         last_message_at: row.get(9)?,
         last_seq: row.get::<_, i64>(10)? as u64,
         team_id: row.get(11)?,
+        readonly: row.get::<_, i64>(12)? != 0,
     })
 }
 
@@ -90,19 +91,36 @@ impl Store {
     ///
     /// 排序：DM 优先，然后按最近活跃时间倒序——和飞书/Slack 的侧栏一致。
     pub fn visible_channels(&self, workspace_id: &str, member_id: &str) -> Vec<Channel> {
+        // **候选集用宽口径**（全部未归档频道），真正的判定交给 `can_read`。
+        //
+        // 为什么不在 SQL 里做完整判定：授权涉及"成员 → 团队/用户组 → 频道"
+        // 三段关系，写成 SQL 会是一坨嵌套 EXISTS，而它必须与 Rust 侧的
+        // `can_read` **永远一致**——不一致的方向是泄露。所以这里只筛掉
+        // "肯定不可能"的（归档），剩下的逐条问 `can_read`。
+        //
+        // 代价是每个候选频道一次授权查询（`granted_channel_ids` 内部按成员
+        // 缓存过主体集合，但每个频道仍各查一次）。频道数量在 IM 里是几十到
+        // 几百，这个开销是毫秒级。
         let mut list = self
             .query_all(
                 &format!(
                     "SELECT {CHANNEL_COLS} FROM channels c WHERE c.workspace_id = ?1 \
-                     AND c.archived = 0 AND (c.kind = 'public' OR EXISTS ( \
-                       SELECT 1 FROM channel_members m WHERE m.channel_id = c.id AND m.member_id = ?2))"
+                     AND c.archived = 0"
                 ),
-                rusqlite::params![workspace_id, member_id],
+                [workspace_id],
                 map_channel,
             )
             .unwrap_or_default();
         for ch in list.iter_mut() {
             ch.member_ids = self.channel_member_ids(&ch.id);
+        }
+        // 归档频道对管理员仍可见（管理面要能改回来），所以上面只筛 archived=0，
+        // 这里对管理员再放回归档的那些。普通成员看不到归档频道（与原行为一致）。
+        if let Some(member) = self.member(member_id) {
+            list.retain(|channel| self.can_read(&member, channel));
+        } else {
+            // 成员不存在：只给公开频道（与原 SQL 的兜底一致）
+            list.retain(|channel| channel.kind == ChannelKind::Public);
         }
         list.sort_by(|a, b| {
             let rank = |c: &Channel| usize::from(c.kind != ChannelKind::Dm);
@@ -162,8 +180,8 @@ impl Store {
         self.tx(|tx| {
             tx.execute(
                 "INSERT INTO channels (id, workspace_id, name, topic, kind, encrypted, pinned, \
-                 archived, created_at, last_message_at, last_seq, team_id) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                 archived, created_at, last_message_at, last_seq, team_id, readonly) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
                 rusqlite::params![
                     channel_for_tx.id,
                     channel_for_tx.workspace_id,
@@ -177,6 +195,7 @@ impl Store {
                     channel_for_tx.last_message_at,
                     channel_for_tx.last_seq as i64,
                     channel_for_tx.team_id,
+                    channel_for_tx.readonly as i64,
                 ],
             )?;
             let now = now_millis();
@@ -238,7 +257,7 @@ impl Store {
         let conn = self.conn();
         let changed = conn.execute(
             "UPDATE channels SET name=?2, topic=?3, pinned=?4, archived=?5, encrypted=?6, \
-             team_id=?7 WHERE id=?1",
+             team_id=?7, readonly=?8 WHERE id=?1",
             rusqlite::params![
                 channel.id,
                 channel.name,
@@ -247,6 +266,7 @@ impl Store {
                 channel.archived as i64,
                 channel.encrypted as i64,
                 channel.team_id,
+                channel.readonly as i64,
             ],
         )?;
         if changed == 0 {

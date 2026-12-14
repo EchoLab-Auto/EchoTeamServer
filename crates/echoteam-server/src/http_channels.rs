@@ -9,7 +9,9 @@ use axum::extract::{Path, Query, State};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use echoteam_domain::model::{Block, Channel, ChannelKind, MemberKind, Message, MessageState};
-use echoteam_domain::protocol::{MessagesResponse, PostMessageRequest, ServerFrame};
+use echoteam_domain::protocol::{
+    ChannelGrantView, MessagesResponse, PostMessageRequest, ServerFrame,
+};
 use echoteam_domain::store::NewMessage;
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +28,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/channels/{id}", patch(update_channel).delete(remove_channel))
         .route("/api/channels/{id}/members", post(add_channel_members))
         .route("/api/channels/{id}/sync-team", post(sync_team))
+        .route(
+            "/api/channels/{id}/grants",
+            get(list_grants).post(add_grant).delete(remove_grant),
+        )
         .route(
             "/api/channels/{id}/members/{member_id}",
             delete(remove_channel_member),
@@ -48,7 +54,7 @@ fn channel_for_post(
     channel_id: &str,
 ) -> Result<Channel, ApiFailure> {
     let channel = channel_for_read(state, member, channel_id)?;
-    permissions::allow_post_channel(member, &channel)?;
+    permissions::allow_post_channel(state, member, &channel)?;
     Ok(channel)
 }
 
@@ -194,6 +200,9 @@ struct UpdateChannelRequest {
     pinned: Option<bool>,
     #[serde(default)]
     archived: Option<bool>,
+    /// 只读频道：成员能读不能发。缺键 = 不改。
+    #[serde(default)]
+    readonly: Option<bool>,
     /// 归属团队。缺键 = 不改；`null` = 取消归属；字符串 = 挂到该团队。
     ///
     /// 与 `PATCH /api/teams` 的 `parent_id` 同一个形状（`Option<Option<T>>`）：
@@ -221,9 +230,16 @@ async fn update_channel(
     // 改名/归档需要管理权限；置顶是个人偏好，任何成员都能改（但不落库到全局，
     // 这里为了简单存到频道上——多租户置顶是 M5 的事）
     // 归属团队也是结构性改动（影响"这个频道属于哪条产线"的对外含义）
-    let structural = req.name.is_some() || req.archived.is_some() || req.team_id.is_some();
-    if structural && !member.role.is_manager() {
-        return Err(ApiFailure::forbidden("只有管理员可以改名或归档频道"));
+    let structural = req.name.is_some()
+        || req.topic.is_some()
+        || req.archived.is_some()
+        || req.team_id.is_some()
+        || req.readonly.is_some();
+    if structural {
+        // 判定交给 store：管理员**或**该频道上被授予 manage 的人。
+        // 后者是"频道负责人不是管理员"这种常见情况的唯一出路。
+        crate::permissions::allow_manage_channel(&state, &member, &channel)
+            .map_err(|denied| ApiFailure::forbidden(denied.message))?;
     }
     if let Some(name) = req.name {
         channel.name = non_empty(&name, "频道名")?;
@@ -236,6 +252,9 @@ async fn update_channel(
     }
     if let Some(archived) = req.archived {
         channel.archived = archived;
+    }
+    if let Some(readonly) = req.readonly {
+        channel.readonly = readonly;
     }
     if let Some(team_id) = req.team_id {
         match team_id {
@@ -291,6 +310,144 @@ async fn remove_channel(
 #[derive(Deserialize)]
 struct ChannelMembersRequest {
     member_ids: Vec<String>,
+}
+
+// ─────────────────────────── 频道授权 ───────────────────────────
+
+/// 把一条授权记录解析成可读的视图（主体名字 + 是否已失效）。
+fn grant_view(state: &AppState, grant: &echoteam_domain::model::ChannelGrant) -> ChannelGrantView {
+    use echoteam_domain::model::GrantSubject;
+    let (name, missing) = match grant.subject {
+        GrantSubject::Member => match state.store.member(&grant.subject_id) {
+            Some(member) => (format!("{}（@{}）", member.display_name, member.username), false),
+            None => (grant.subject_id.clone(), true),
+        },
+        GrantSubject::Team => match state.store.team(&grant.subject_id) {
+            Some(team) => (team.name, false),
+            None => (grant.subject_id.clone(), true),
+        },
+        GrantSubject::Group => match state.store.group(&grant.subject_id) {
+            Some(group) => (group.name, false),
+            None => (grant.subject_id.clone(), true),
+        },
+    };
+    ChannelGrantView {
+        subject: grant.subject,
+        subject_id: grant.subject_id.clone(),
+        subject_name: name,
+        permission: grant.permission,
+        granted_at: grant.granted_at,
+        missing,
+    }
+}
+
+async fn list_grants(
+    State(state): State<AppState>,
+    Authed { member }: Authed,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<ChannelGrantView>>, ApiFailure> {
+    let channel = channel_for_read(&state, &member, &path_param(Path(id), "频道 id")?)?;
+    // 谁能看授权名单：能管这个频道的人。普通成员看不到——名单本身就是信息
+    // （谁知道有谁被允许），而且列表里会暴露不在频道里的人的名字。
+    crate::permissions::allow_manage_channel(&state, &member, &channel)
+        .map_err(|denied| ApiFailure::forbidden(denied.message))?;
+    Ok(Json(
+        state
+            .store
+            .channel_grants(&channel.id)
+            .iter()
+            .map(|grant| grant_view(&state, grant))
+            .collect(),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct GrantRequest {
+    subject: echoteam_domain::model::GrantSubject,
+    subject_id: String,
+    permission: echoteam_domain::model::ChannelPermission,
+}
+
+/// 加一条授权。**校验主体存在且同组织**——跨组织授权等于把两家公司的
+/// 权限缝在一起，而外键只能保证 id 存在。
+async fn add_grant(
+    State(state): State<AppState>,
+    Authed { member }: Authed,
+    Path(id): Path<String>,
+    Json(req): Json<GrantRequest>,
+) -> Result<Json<Vec<ChannelGrantView>>, ApiFailure> {
+    use echoteam_domain::model::GrantSubject;
+    let channel = channel_for_read(&state, &member, &path_param(Path(id), "频道 id")?)?;
+    crate::permissions::allow_manage_channel(&state, &member, &channel)
+        .map_err(|denied| ApiFailure::forbidden(denied.message))?;
+
+    // 主体必须存在且属于本组织
+    let workspace_id = match req.subject {
+        GrantSubject::Member => state
+            .store
+            .member(&req.subject_id)
+            .map(|m| m.workspace_id)
+            .ok_or_else(|| ApiFailure::not_found("成员不存在"))?,
+        GrantSubject::Team => state
+            .store
+            .team(&req.subject_id)
+            .map(|t| t.workspace_id)
+            .ok_or_else(|| ApiFailure::not_found("团队不存在"))?,
+        GrantSubject::Group => state
+            .store
+            .group(&req.subject_id)
+            .map(|g| g.workspace_id)
+            .ok_or_else(|| ApiFailure::not_found("用户组不存在"))?,
+    };
+    if workspace_id != channel.workspace_id {
+        return Err(ApiFailure::bad_request("授权对象不属于本组织"));
+    }
+
+    state
+        .store
+        .add_channel_grant(&channel.id, req.subject, &req.subject_id, req.permission)
+        .map_err(|error| ApiFailure::bad_request(error.to_string()))?;
+
+    Ok(Json(
+        state
+            .store
+            .channel_grants(&channel.id)
+            .iter()
+            .map(|grant| grant_view(&state, grant))
+            .collect(),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct RevokeRequest {
+    subject: echoteam_domain::model::GrantSubject,
+    subject_id: String,
+    permission: echoteam_domain::model::ChannelPermission,
+}
+
+async fn remove_grant(
+    State(state): State<AppState>,
+    Authed { member }: Authed,
+    Path(id): Path<String>,
+    Json(req): Json<RevokeRequest>,
+) -> Result<Json<Vec<ChannelGrantView>>, ApiFailure> {
+    let channel = channel_for_read(&state, &member, &path_param(Path(id), "频道 id")?)?;
+    crate::permissions::allow_manage_channel(&state, &member, &channel)
+        .map_err(|denied| ApiFailure::forbidden(denied.message))?;
+
+    state
+        .store
+        .remove_channel_grant(&channel.id, req.subject, &req.subject_id, req.permission)
+        .map_err(|error| ApiFailure::bad_request(error.to_string()))?;
+
+    Ok(Json(
+        state
+            .store
+            .channel_grants(&channel.id)
+            .iter()
+            .map(|grant| grant_view(&state, grant))
+            .collect(),
+    ))
 }
 
 /// 把频道的归属团队的成员**一次性**加进来。

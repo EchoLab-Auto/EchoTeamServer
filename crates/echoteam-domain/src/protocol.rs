@@ -502,6 +502,23 @@ pub struct TeamView {
     pub created_at: i64,
 }
 
+/// 一条频道授权在界面上的样子。
+///
+/// 主体已经解析成名字：`subject_id` 对用户没有意义，而"研发中心 / 值班组 /
+/// @bob"是能直接读的。解不出来的（主体被删了）保留 id 并标 `missing`，
+/// 让用户知道该撤掉这条——而不是让它静默消失、权限却还在。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelGrantView {
+    pub subject: crate::model::GrantSubject,
+    pub subject_id: Id,
+    pub subject_name: String,
+    pub permission: crate::model::ChannelPermission,
+    pub granted_at: i64,
+    /// 主体已不存在（团队/用户组被删、成员被移除）。
+    #[serde(default)]
+    pub missing: bool,
+}
+
 /// 一个用户组在界面上的样子。
 ///
 /// 与 [`TeamView`] 刻意不同：没有 `parent_id`、没有 `lead`。加一个永远为

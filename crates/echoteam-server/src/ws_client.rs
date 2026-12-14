@@ -273,7 +273,7 @@ async fn handle_client_frame(
                 .ok_or_else(|| err("not_found", "频道不存在"))?;
             crate::permissions::ensure_workspace(&member, &channel.workspace_id)
                 .map_err(|d| err(d.code, d.message))?;
-            crate::permissions::allow_read_channel(&member, &channel)
+            crate::permissions::allow_read_channel(&state, &member, &channel)
                 .map_err(|d| err(d.code, d.message))?;
             let (messages, has_more) =
                 state
@@ -302,7 +302,7 @@ async fn handle_client_frame(
                 .ok_or_else(|| err("not_found", "频道不存在"))?;
             crate::permissions::ensure_workspace(&member, &channel.workspace_id)
                 .map_err(|d| err(d.code, d.message))?;
-            crate::permissions::allow_post_channel(&member, &channel)
+            crate::permissions::allow_post_channel(&state, &member, &channel)
                 .map_err(|d| err(d.code, d.message))?;
             let blocks = dispatch::blocks_from_input(blocks, text);
             if blocks.is_empty() {
@@ -394,7 +394,7 @@ async fn handle_client_frame(
                 .store
                 .channel(&message.channel_id)
                 .ok_or_else(|| err("not_found", "频道不存在"))?;
-            crate::permissions::allow_post_channel(&member, &channel)
+            crate::permissions::allow_post_channel(&state, &member, &channel)
                 .map_err(|d| err(d.code, d.message))?;
             validate_encryption(&channel, &blocks).map_err(|m| err("bad_request", m))?;
             let mentions = state.store.resolve_mentions(&member.workspace_id, &blocks);
@@ -474,7 +474,7 @@ async fn handle_client_frame(
                 .ok_or_else(|| err("not_found", "频道不存在"))?;
             crate::permissions::ensure_workspace(&member, &channel.workspace_id)
                 .map_err(|d| err(d.code, d.message))?;
-            crate::permissions::allow_read_channel(&member, &channel)
+            crate::permissions::allow_read_channel(&state, &member, &channel)
                 .map_err(|d| err(d.code, d.message))?;
             rtc::start(state, &member, &channel, &kind).map_err(|m| err("call_failed", m))?;
             Ok(())

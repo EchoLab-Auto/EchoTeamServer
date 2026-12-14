@@ -125,7 +125,7 @@ pub fn accept(state: &AppState, member_id: &str, call_id: &str) -> Result<CallRe
         .store
         .member(member_id)
         .ok_or_else(|| "成员不存在".to_string())?;
-    permissions::allow_read_channel(&member, &channel).map_err(|d| d.message)?;
+    permissions::allow_read_channel(state, &member, &channel).map_err(|d| d.message)?;
 
     with_participants(call_id, |list| {
         if !list.iter().any(|m| m == member_id) {

@@ -511,7 +511,7 @@ pub fn channel_for_read(
         .channel(channel_id)
         .ok_or_else(|| ApiFailure::not_found("频道不存在"))?;
     permissions::ensure_workspace(member, &channel.workspace_id)?;
-    permissions::allow_read_channel(member, &channel)?;
+    permissions::allow_read_channel(state, member, &channel)?;
     Ok(channel)
 }
 
