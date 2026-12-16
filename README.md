@@ -56,7 +56,7 @@ cd ../EchoTeamClient && npm install && npm run dev   # http://localhost:5173
 
 ```text
 crates/
-├── echoteam-domain/      领域模型 + 线协议 + 存储 + 鉴权（零网络依赖，13 个单测）
+├── echoteam-domain/      领域模型 + 线协议 + 存储 + 鉴权（零网络依赖，62 个单测）
 ├── echoteam-server/      axum 装配：HTTP API、/ws（人类）、/ws/agent（Agent 网关）
 ├── echoteam-agent-sdk/   接入 SDK：连接/注册/重连 + begin→delta→end 时序
 └── echoteam-agent-demo/  示例 Agent（用 SDK 实现）：流式 + 推理 + 工具调用 + 取消
@@ -99,7 +99,7 @@ ECHOTEAM_WEB_DIR=../EchoTeamClient/dist cargo run --release -p echoteam-server
 ## 测试
 
 ```bash
-cargo test --workspace          # domain 33 + server 51 + SDK doctest
+cargo test --workspace
 node scripts/e2e.mjs            # 端到端 M0+M1（需要 server + agent 在跑）
 node scripts/e2e-m2m4.mjs       # 端到端 M2-M4（会自己起一个本地 Webhook 接收端）
 ```
@@ -114,6 +114,12 @@ node scripts/e2e-m2m4.mjs       # 端到端 M2-M4（会自己起一个本地 Web
 | **M3** | 多工作区、权限模型、审计日志、Webhook 集成 | 完成 |
 | **M4** | E2EE 加密频道、离线推送、音视频信令 | 完成 |
 | M5 | 令牌版本号、速率限制、审计轮转、E2EE 密钥备份、SFU | 计划 |
+
+## 连接恢复与未读
+
+同一 Agent 重连会接管旧连接。旧任务中止，待审批失效；旧连接稍后退出不会影响新会话。
+每个连接有独立的有界 FIFO。超限会告警并断开该连接。客户端重订后逐频道同步最近 60 条历史，较早内容须翻页；订阅本身不推进已读。未读汇总只统计可见频道。
+临时信令和未执行的 Agent 任务没有持久化重放保证，不应把网关入队等同于执行成功。
 
 ## 已知取舍
 

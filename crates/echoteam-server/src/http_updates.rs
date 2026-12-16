@@ -395,12 +395,14 @@ mod tests {
 
     fn harness() -> Harness {
         let dir = tempfile::tempdir().expect("临时目录");
-        let mut config = Config::default();
-        config.data_dir = dir.path().to_path_buf();
         // 每次测试自己起一份库：用默认的 `data/` 会写到工作目录，
         // 并行跑测试时互相踩。
-        config.admin_password = "test-password".to_string();
-        config.demo_agent = false;
+        let config = Config {
+            data_dir: dir.path().to_path_buf(),
+            admin_password: "test-password".to_string(),
+            demo_agent: false,
+            ..Default::default()
+        };
 
         let store = Store::open(Some(config.document_path())).expect("开库");
         bootstrap::bootstrap(&store, &config).expect("种子数据");

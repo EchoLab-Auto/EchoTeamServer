@@ -314,6 +314,11 @@ CREATE TABLE IF NOT EXISTS approvals (
   note         TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(workspace_id, status);
+-- 过期清扫（`expire_approvals`）按 `status = 'pending' AND requested_at < ?` 找候选。
+-- 上面那条索引以 workspace_id 打头，这里没有 workspace_id 条件用不上，会退化成
+-- 全表扫描——而且每 30 秒跑一次、还占着 SQLite 的写锁。补一条以 status 打头、
+-- requested_at 收尾的索引。老库打开时也会执行这句 `IF NOT EXISTS`，自动补齐。
+CREATE INDEX IF NOT EXISTS idx_approvals_expiry ON approvals(status, requested_at);
 
 -- ── M3：审计日志 ─────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS audit_log (
@@ -659,6 +664,68 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(count, 0, "事务失败必须回滚");
+    }
+
+    #[test]
+    fn legacy_db_gets_approvals_expiry_index() {
+        // 模拟"老库"：approvals 还是 M2 的样子（没有 call_id 列），也没有
+        // idx_approvals_expiry —— 只有旧版的 (workspace_id, status) 索引。
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE approvals (
+                   id TEXT PRIMARY KEY,
+                   workspace_id TEXT NOT NULL,
+                   channel_id TEXT NOT NULL,
+                   message_id TEXT,
+                   task_id TEXT NOT NULL,
+                   agent_id TEXT NOT NULL,
+                   tool_name TEXT NOT NULL,
+                   tool_input TEXT NOT NULL,
+                   status TEXT NOT NULL,
+                   requested_at INTEGER NOT NULL,
+                   decided_at INTEGER,
+                   decided_by TEXT,
+                   note TEXT
+                 );
+                 CREATE INDEX idx_approvals_status ON approvals(workspace_id, status);
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(Some(path)).unwrap();
+        let index: Option<String> = store
+            .query_one(
+                "SELECT name FROM sqlite_master WHERE type = 'index' \
+                 AND tbl_name = 'approvals' AND name = 'idx_approvals_expiry'",
+                [],
+                |r| Ok(r.get(0)?),
+            )
+            .unwrap();
+        assert_eq!(
+            index.as_deref(),
+            Some("idx_approvals_expiry"),
+            "老库打开时必须补上过期清扫索引"
+        );
+
+        // 清扫语句的查询计划必须走这条索引，而不是 SCAN approvals。
+        let plan: Vec<String> = store
+            .query_all(
+                "EXPLAIN QUERY PLAN UPDATE approvals SET status = 'expired', decided_at = 1 \
+                 WHERE status = 'pending' AND requested_at < 2 RETURNING id",
+                [],
+                |r| Ok(r.get::<_, String>(3)?),
+            )
+            .unwrap();
+        let plan = plan.join("\n");
+        assert!(
+            plan.contains("idx_approvals_expiry"),
+            "查询计划未走索引:\n{plan}"
+        );
+        assert!(!plan.contains("SCAN approvals"), "仍是全表扫描:\n{plan}");
     }
 
     #[test]

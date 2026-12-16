@@ -14,10 +14,14 @@
 
 use echoteam_domain::id::mint;
 use echoteam_domain::model::{
-    Block, Channel, ChannelKind, Id, Member, MemberKind, Message, MessageState,
-    Presence, ToolStatus,
+    Block, Channel, ChannelKind, Id, Member, MemberKind, Message, MessageMeta, MessageState,
+    Presence,
 };
 use echoteam_domain::protocol::{AgentOutbound, AgentTask, ServerFrame, Trigger, TriggerKind};
+// 只被 `mark_tool_pending_approval`（`#[cfg(test)]`）用到
+#[cfg(test)]
+use echoteam_domain::model::ToolStatus;
+use echoteam_domain::store::NewMessage;
 
 use crate::hub::TaskState;
 use crate::state::AppState;
@@ -53,28 +57,17 @@ pub fn announce_message(state: &AppState, message: &Message) {
     notify_push(state, message);
 }
 
-/// 给该频道内**在线**成员重推未读汇总。
-///
-/// 为什么服务端要主动推：未读数取决于每个人的读游标，客户端自己算不出来
-/// （它不知道别人读了没读）。最早这里只在连接/subscribe/read 时推，导致
-/// "别人发到我没看的频道"不会亮红点——客户端只能本地 +1 硬凑，多端登录时
-/// 必然不准。
-///
-/// 成本：每个在线成员一次聚合查询（`unread_summary` 用 MIN(seq) 一次拿全）。
-/// 离线成员直接跳过——他们没有 UI 需要更新，下次连上会拿到全量。
+/// 未读提醒按可见性而非成员表投递。每人只计算一次，所有在线设备共享结果。
 fn push_unread_summary(state: &AppState, channel_id: &str) {
-    let Some(channel) = state.store.channel(channel_id) else {
-        return;
-    };
-    for member_id in state.store.channel_member_ids(channel_id) {
-        if state.hub.client_count_of(&member_id) == 0 {
+    let Some(channel) = state.store.channel(channel_id) else { return };
+    if channel.archived { return; }
+    for id in state.hub.online_client_ids() {
+        let Some(member) = state.store.member(&id) else { continue };
+        if member.workspace_id != channel.workspace_id || state.store.check_read(&member, &channel).is_err() {
             continue;
         }
-        let counts = crate::http::unread_counts_of(state, &channel.workspace_id, &member_id);
-        state.hub.send_to_member(
-            &member_id,
-            &ServerFrame::UnreadSummary { counts },
-        );
+        let counts = crate::http::unread_view(state, &member);
+        state.hub.send_to_member(&id, &ServerFrame::UnreadSummary { counts });
     }
 }
 
@@ -332,6 +325,64 @@ pub fn wake_agents(state: &AppState, channel: &Channel, trigger: &Message) {
     }
 }
 
+/// 人发的消息落库 + 收尾：**HTTP 与 WS 两条发送路径共用的这一份**。
+///
+/// 之所以单独提出来：这两条路径原先各抄了一遍"解析 @ → 算深度 → 插消息 →
+/// 绑附件 → 推进读游标 → 广播 → 唤醒 Agent"。两边只要有一处漏了（M0 就出现过
+/// "HTTP 唤醒、WS 不唤醒"），消息的行为就取决于客户端用哪条路发。
+///
+/// 留在调用方的都是**呈现差异**：
+/// - 内容为空 / 加密校验（HTTP 回 400，WS 回 error 帧）；
+/// - `client_msg_id` 幂等命中后的回包（HTTP 返回已有消息，WS 回 `ack` 帧）；
+/// - 审计 detail（HTTP 带 `seq`，WS 带 `via: "ws"`）。
+///
+/// 调用前 `blocks` 必须已过 `blocks_from_input`，且非空、已过 `validate_encryption`。
+pub fn commit_message(
+    state: &AppState,
+    member: &Member,
+    channel: &Channel,
+    blocks: &[Block],
+    reply_to: Option<String>,
+    client_msg_id: Option<String>,
+) -> Result<Message, echoteam_domain::store::StoreError> {
+    let mentions = state.store.resolve_mentions(&member.workspace_id, blocks);
+    // 深度：回复某条 Agent 消息时继承其深度 + 1
+    let depth = match &reply_to {
+        Some(parent) => state
+            .store
+            .message(parent)
+            .map(|m| m.depth + 1)
+            .unwrap_or(0),
+        None => 0,
+    };
+    let message = state.store.insert_message(
+        &member.workspace_id,
+        &channel.id,
+        &member.id,
+        blocks.to_vec(),
+        MessageState::Final,
+        NewMessage {
+            reply_to,
+            meta: MessageMeta {
+                client_msg_id,
+                mentions,
+                agent_run: None,
+            },
+            depth,
+        },
+    )?;
+    // 附件绑定
+    let att_ids = attachment_ids(blocks);
+    if !att_ids.is_empty() {
+        state.store.bind_attachments(&message.id, &att_ids);
+    }
+    // 自己发的话等于已读到这里
+    state.store.advance_read(&member.id, &channel.id, message.seq);
+    announce_message(state, &message);
+    wake_agents(state, channel, &message);
+    Ok(message)
+}
+
 fn dispatch_task(
     state: &AppState,
     channel: &Channel,
@@ -357,19 +408,13 @@ fn dispatch_task(
         instruction,
     };
 
-    state.hub.track_task(TaskState {
+    if !state.hub.dispatch_task(TaskState {
         task_id: task_id.clone(),
         agent_id: agent_id.to_string(),
         channel_id: channel.id.clone(),
         trigger_message_id: trigger.id.clone(),
         message_id: None,
-    });
-
-    if !state
-        .hub
-        .send_to_agent(agent_id, &AgentOutbound::Task { task })
-    {
-        state.hub.finish_task(&task_id);
+    }, AgentOutbound::Task { task }) {
         state.hub.send_to_member(
             &trigger.sender_id,
             &ServerFrame::error("agent_unreachable", format!("{agent_name} 的连接已断开")),
@@ -456,9 +501,7 @@ fn build_instruction(
         None => String::new(),
     };
     format!(
-        "{reason}\n你是 {agent_name}。请针对下面的消息给出回复（可以直接回答，也可以先说明思路）：\n\n{body}{turn_reply}"
-        ,
-        turn_reply = format!("{turn_note}{reply_note}")
+        "{reason}\n你是 {agent_name}。请针对下面的消息给出回复（可以直接回答，也可以先说明思路）：\n\n{body}{turn_note}{reply_note}"
     )
 }
 
@@ -531,7 +574,10 @@ pub fn attachment_ids(blocks: &[Block]) -> Vec<String> {
 }
 
 /// 把工具调用块标记成"等待审批"，前端据此渲染审批按钮。
-#[allow(dead_code)] // 供 SDK/测试使用；线上路径由 approval 帧驱动
+///
+/// 线上路径由 `approval` 帧驱动（见 `ws_agent`），这个函数只剩测试在用，
+/// 所以只在测试构建里编译——留着 `#[allow(dead_code)]` 会掩盖真正的死代码。
+#[cfg(test)]
 pub fn mark_tool_pending_approval(blocks: &mut [Block], call_id: &str, reason: &str) {
     for block in blocks.iter_mut() {
         if let Block::Tool {
@@ -587,6 +633,42 @@ pub fn publish_event(state: &AppState, event: &str, payload: serde_json::Value) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grant_only_unread_reaches_both_devices_until_revoked() {
+        use crate::{config::Config, hub::Hub};
+        use echoteam_domain::{Store, TokenAuthority};
+        use echoteam_domain::model::{ChannelKind, ChannelPermission, GrantSubject, Member, MessageState};
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { data_dir: dir.path().into(), ..Default::default() };
+        let auth = TokenAuthority::new(config.token_secret.clone(), config.token_ttl_secs);
+        let state = AppState::new(Store::open(None).unwrap(), Hub::new(), auth, config, None);
+        let store = &state.store;
+        let ws = store.create_workspace("one", "owner").unwrap().id;
+        let other = store.create_workspace("two", "other").unwrap().id;
+        let owner = Member::new_human("owner", "Owner").in_workspace(&ws);
+        let bob = Member::new_human("bob", "Bob").in_workspace(&ws);
+        let outsider = Member::new_human("outside", "Outside").in_workspace(&other);
+        for member in [&owner, &bob, &outsider] { store.add_member(member).unwrap(); }
+        let id = store.create_channel(&ws, "secret", ChannelKind::Private, vec![owner.id.clone()]).unwrap().id;
+        store.insert_message(&ws, &id, &owner.id, vec![Block::text("hello")], MessageState::Final,
+            echoteam_domain::store::NewMessage::default()).unwrap();
+        let (_, _, mut a) = state.hub.register_client(&bob.id);
+        let (_, _, mut b) = state.hub.register_client(&bob.id);
+        let (_, _, foreign) = state.hub.register_client(&outsider.id);
+        store.add_channel_grant(&id, GrantSubject::Member, &bob.id, ChannelPermission::Read).unwrap();
+        push_unread_summary(&state, &id);
+        for rx in [&mut a, &mut b] {
+            assert!(matches!(rx.try_recv(), Ok(ServerFrame::UnreadSummary { counts })
+                if counts.iter().any(|c| c.channel_id == id && c.count == 1)));
+        }
+        store.remove_channel_grant(&id, GrantSubject::Member, &bob.id, ChannelPermission::Read).unwrap();
+        push_unread_summary(&state, &id);
+        assert!(a.is_empty() && b.is_empty());
+        let public = store.create_channel(&ws, "public", ChannelKind::Public, vec![owner.id]).unwrap();
+        push_unread_summary(&state, &public.id);
+        assert!(!a.is_empty() && foreign.is_empty());
+    }
 
     #[test]
     fn blocks_from_input_prefers_explicit_blocks() {

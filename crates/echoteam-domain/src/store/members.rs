@@ -6,7 +6,6 @@
 
 use rusqlite::Row;
 
-use crate::auth::DEFAULT_ITERATIONS;
 use crate::id::{mint, now_millis};
 use crate::model::{
     AgentCredential, Credential, Member, MemberKind, Presence, Role, Workspace,
@@ -410,7 +409,7 @@ impl Store {
             vec![],
         )?;
         // 兜底：add_member 在建频道之前执行，公开频道的自动纳入没覆盖到它
-        self.add_channel_members(&general.id, &[owner.id.clone()])?;
+        self.add_channel_members(&general.id, std::slice::from_ref(&owner.id))?;
         Ok((workspace, owner, general))
     }
 
@@ -421,11 +420,6 @@ impl Store {
             "UPDATE agent_credentials SET last_seen_at = ?2 WHERE member_id = ?1",
             rusqlite::params![member_id, now_millis()],
         );
-    }
-
-    /// 测试/迁移用：确认默认迭代次数常量没被写歪。
-    pub fn default_iterations(&self) -> u32 {
-        DEFAULT_ITERATIONS
     }
 }
 

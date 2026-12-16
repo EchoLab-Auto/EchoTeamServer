@@ -85,9 +85,6 @@
 //!
 //! 所有 base64 一律 `base64::engine::general_purpose::URL_SAFE_NO_PAD`（JWT/RFC 8291 要求）。
 
-// 这个模块先于 main.rs 的接线落地，允许暂时"未被使用"而不刷警告。
-#![allow(dead_code)]
-
 use std::io::Read as _;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -137,8 +134,6 @@ pub enum PushError {
     InvalidPoint(&'static str),
     #[error("P-256 标量非法：{0}")]
     InvalidScalar(&'static str),
-    #[error("ECDH 结果是无穷远点（对方公钥是非法的小子群元素）")]
-    EcdhInfinity,
     #[error("明文过长：{actual} 字节，单条记录上限 {max} 字节")]
     PayloadTooLarge { actual: usize, max: usize },
     #[error("JSON 序列化失败：{0}")]
@@ -544,6 +539,10 @@ fn gcm_encrypt(
 }
 
 /// AES-128-GCM 解密；tag 不匹配返回 `None`（同时覆盖"篡改密文"与"篡改 tag"两种情况）。
+///
+/// 线上只加密不解密（客户端才持有频道密钥），这里仅供测试做"加密 → 解密"
+/// 回环校验，所以只在测试构建里编译。
+#[cfg(test)]
 fn gcm_decrypt(
     key: &[u8; 16],
     nonce: &[u8; 12],
@@ -695,13 +694,6 @@ impl VapidKeys {
         SecretKey::from_slice(&arr).map_err(|_| PushError::InvalidScalar("私钥不在 [1, n-1] 内"))
     }
 
-    /// 公钥点。
-    fn public_point(&self) -> Result<PublicKey, PushError> {
-        let bytes = b64u_decode("vapid public_key", &self.public_key)?;
-        PublicKey::from_sec1_bytes(&bytes)
-            .map_err(|_| PushError::InvalidPoint("公钥不是合法的 P-256 点"))
-    }
-
     /// 签一个 ES256 JWT（`header.claims.signature` 三段 base64url）。
     ///
     /// header 固定 `{"typ":"JWT","alg":"ES256"}`；claims 是
@@ -771,7 +763,7 @@ fn endpoint_origin(endpoint: &str) -> Result<String, PushError> {
         return Err(PushError::InvalidEndpoint(endpoint.to_string()));
     }
     let end = rest
-        .find(|c| c == '/' || c == '?' || c == '#')
+        .find(['/', '?', '#'])
         .unwrap_or(rest.len());
     let authority = &rest[..end];
     if authority.is_empty() {
@@ -814,6 +806,9 @@ impl Subscription {
     /// 从浏览器上报的 JSON 解析：`{"endpoint":..., "keys":{"p256dh":...,"auth":...}}`。
     ///
     /// 前端直接把 `PushSubscription.toJSON()` 的结果 POST 上来即可。
+    /// HTTP 端点收的是扁平字段（见 `http_admin::SubscribeRequest`），所以这个
+    /// 解析器目前只有测试在用。
+    #[cfg(test)]
     pub fn from_json(text: &str) -> Result<Self, PushError> {
         #[derive(serde::Deserialize)]
         struct Keys {
@@ -979,7 +974,7 @@ fn parse_endpoint(endpoint: &str) -> Result<HttpEndpoint, PushError> {
     let scheme = scheme.to_ascii_lowercase();
 
     let end = rest
-        .find(|c| c == '/' || c == '?' || c == '#')
+        .find(['/', '?', '#'])
         .unwrap_or(rest.len());
     let authority = &rest[..end];
     let mut path = rest[end..].to_string();
@@ -1179,21 +1174,6 @@ pub async fn send(
     classify_status(code)
 }
 
-/// 便捷入口：把订阅当成"已失效需删除"的信号直接折成 `bool`，
-/// 让上层的清理逻辑（删订阅）写得短一些。
-pub async fn send_and_should_remove(
-    keys: &VapidKeys,
-    sub: &Subscription,
-    payload: &PushPayload,
-    timeout: std::time::Duration,
-) -> (bool, Option<PushError>) {
-    match send(keys, sub, payload, timeout).await {
-        Ok(true) => (false, None),
-        Ok(false) => (true, None),
-        Err(err) => (false, Some(err)),
-    }
-}
-
 // ============================================================================
 // 测试
 // ============================================================================
@@ -1269,7 +1249,7 @@ mod tests {
         let mut key_info = b"WebPush: info\x00".to_vec();
         key_info.extend_from_slice(ua_pub.to_encoded_point(false).as_bytes());
         key_info.extend_from_slice(as_pub.to_encoded_point(false).as_bytes());
-        let ikm = hkdf(auth, &shared.raw_secret_bytes(), &key_info, 32).unwrap();
+        let ikm = hkdf(auth, shared.raw_secret_bytes(), &key_info, 32).unwrap();
         let cek = hkdf(salt, &ikm, b"Content-Encoding: aes128gcm\x00", 16).unwrap();
         let nonce = hkdf(salt, &ikm, b"Content-Encoding: nonce\x00", 12).unwrap();
 

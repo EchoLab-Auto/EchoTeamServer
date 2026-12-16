@@ -71,12 +71,12 @@ async fn handle_task(ctx: TaskContext) -> anyhow::Result<()> {
             .await?;
         if outcome.approved {
             let who = outcome.decided_by.unwrap_or_else(|| "管理员".to_string());
-            ctx.tool_finish(idx, "call-approve", "cleanup", "清理 /tmp 下 30 天前的临时文件", &format!("已批准并发起清理（审批人：{who}）"))?;
+            ctx.tool_finish(idx, "call-approve", "cleanup", "清理 /tmp 下 30 天前的临时文件", format!("已批准并发起清理（审批人：{who}）"))?;
             ctx.stream(0, &format!("清理任务已获 {who} 批准，正在执行。"), 3, Duration::from_millis(20))
                 .await?;
         } else {
             let why = outcome.note.unwrap_or_else(|| "未说明原因".to_string());
-            ctx.tool_fail(idx, "call-approve", "cleanup", "清理 /tmp 下 30 天前的临时文件", &format!("被拒绝：{why}"))?;
+            ctx.tool_fail(idx, "call-approve", "cleanup", "清理 /tmp 下 30 天前的临时文件", format!("被拒绝：{why}"))?;
             ctx.stream(0, &format!("清理被拒绝（{why}），我没有执行任何删除操作。"), 3, Duration::from_millis(20))
                 .await?;
         }

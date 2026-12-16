@@ -538,6 +538,40 @@ pub fn path_param(Path(value): Path<String>, field: &str) -> Result<String, ApiF
     non_empty(&value, field)
 }
 
+/// 区分"字段没出现"与"字段是 null"。
+///
+/// `Option<Option<T>>` 的默认 `Deserialize` 会把两者都变成 `None`，于是
+/// "把负责人清空 / 把频道从团队里摘出来"这类动作在协议上就无法表达了。
+/// 这个函数让 `null` 落到 `Some(None)`，缺键保持 `None`。
+///
+/// HTTP 侧多处 PATCH 请求体共用（`/api/teams`、`/api/channels`）。
+pub fn double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// 把 `StoreError` 翻成 HTTP 失败。
+///
+/// 与 `impl From<StoreError> for ApiFailure` 的差别是这里保留 store 给出的
+/// 原始消息（`NotFound` 的 `what` 更具体，`other` 归到 `internal` 而不是 `io`）。
+/// 团队 / 用户组两个端点共用这一份，避免同一套映射写两遍后慢慢跑偏。
+pub fn store_failure(error: echoteam_domain::store::StoreError) -> ApiFailure {
+    use echoteam_domain::store::StoreError;
+    match error {
+        StoreError::NotFound(message) => ApiFailure::not_found(message),
+        StoreError::Rejected(message) => ApiFailure::bad_request(message),
+        StoreError::Conflict(message) => ApiFailure::conflict(message),
+        other => ApiFailure::new(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            other.to_string(),
+        ),
+    }
+}
+
 /// 未读汇总的对外形状（一次聚合查询，不再逐频道补查 `first_seq`）。
 pub fn unread_view(state: &AppState, member: &Member) -> Vec<echoteam_domain::protocol::UnreadCount> {
     unread_counts_of(state, &member.workspace_id, &member.id)

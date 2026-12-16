@@ -520,10 +520,11 @@ async fn rotate_agent_token(
     if target.workspace_id != member.workspace_id {
         return Err(ApiFailure::not_found("成员不属于当前工作区"));
     }
+    let _lifecycle = state.hub.lifecycle(&id);
     let (token, cred) = mint_agent_credential(&id);
     state.store.set_agent_credential(&cred)?;
     // 旧令牌立刻失效 = 断开旧连接（否则旧连接会一直收任务）
-    state.hub.unregister_agent(&id);
+    state.hub.disconnect_agent(&id);
     state.store.audit(
         Some(&member.workspace_id),
         Some(&member.id),

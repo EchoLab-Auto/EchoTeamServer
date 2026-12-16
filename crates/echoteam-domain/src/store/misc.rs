@@ -118,14 +118,6 @@ impl Store {
         Ok(())
     }
 
-    pub fn bind_approval_message(&self, approval_id: &str, message_id: &str) {
-        let conn = self.conn();
-        let _ = conn.execute(
-            "UPDATE approvals SET message_id = ?2 WHERE id = ?1",
-            rusqlite::params![approval_id, message_id],
-        );
-    }
-
     pub fn approval(&self, id: &str) -> Option<ApprovalRecord> {
         self.query_one(
             "SELECT id, workspace_id, channel_id, message_id, task_id, agent_id, tool_name, \
@@ -188,15 +180,58 @@ impl Store {
     }
 
     /// 把超时未决的审批标成过期（后台任务定期跑）。
-    pub fn expire_approvals(&self, older_than_ms: i64) -> usize {
-        let cutoff = now_millis() - older_than_ms;
+    ///
+    /// 返回**本次真正从 `pending` 转成 `expired` 的记录**（`UPDATE ... RETURNING`）。
+    /// 调用方据此精确通知 Agent，不需要再把全部工作区的审批拉一遍、拿
+    /// `decided_at` 的时间窗口去猜"哪些是刚过期的"——那种做法在重启/多实例时
+    /// 会重复通知，而且要读全表。
+    ///
+    /// 安全性：`WHERE status = 'pending'` 是条件更新，与 `decide_approval` 的
+    /// `WHERE id = ? AND status = 'pending'` 互为防线，用户已经决定的审批不可能
+    /// 被过期覆盖（谁先写到谁算数）；`RETURNING` 只回吐真正被改到的行，不会
+    /// 把"没改成"的记录再通知一遍。
+    ///
+    /// 性能：`WHERE status = 'pending' AND requested_at < ?` 走
+    /// `idx_approvals_expiry(status, requested_at)`，不再全表扫 `approvals`
+    /// （老库在 `Store::open` 时由 SCHEMA 里的 `CREATE INDEX IF NOT EXISTS` 补齐）。
+    pub fn expire_approvals(&self, older_than_ms: i64) -> Vec<ApprovalRecord> {
+        let now = now_millis();
+        let cutoff = now.saturating_sub(older_than_ms);
+        let sql = "UPDATE approvals SET status = 'expired', decided_at = ?1 \
+                   WHERE status = 'pending' AND requested_at < ?2 \
+                   RETURNING id, workspace_id, channel_id, message_id, task_id, agent_id, \
+                   tool_name, tool_input, call_id, status, requested_at, decided_at, decided_by, note";
         let conn = self.conn();
-        conn.execute(
-            "UPDATE approvals SET status = 'expired', decided_at = ?1 \
-             WHERE status = 'pending' AND requested_at < ?2",
-            rusqlite::params![now_millis(), cutoff],
-        )
-        .unwrap_or(0)
+        let mut stmt = match conn.prepare(sql) {
+            Ok(stmt) => stmt,
+            Err(e) => {
+                super::complain(sql, &e);
+                return Vec::new();
+            }
+        };
+        let mut rows = match stmt.query(rusqlite::params![now, cutoff]) {
+            Ok(rows) => rows,
+            Err(e) => {
+                super::complain(sql, &e);
+                return Vec::new();
+            }
+        };
+        let mut expired = Vec::new();
+        loop {
+            match rows.next() {
+                Ok(Some(row)) => {
+                    if let Ok(record) = map_approval(row) {
+                        expired.push(record);
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    super::complain(sql, &e);
+                    break;
+                }
+            }
+        }
+        expired
     }
 }
 
@@ -270,10 +305,9 @@ impl Store {
         target: Option<(&str, &str)>,
         detail: Option<serde_json::Value>,
     ) {
-        let allow_audit_failure = || {};
-        if let Err(_e) = self.try_audit(workspace_id, actor_id, action_name, target, detail) {
-            allow_audit_failure();
-        }
+        // 失败**故意丢弃**：审计写不进去不该让业务操作失败（见函数文档）。
+        // 早先这里套了个空闭包来"吞掉"未用变量，纯属噪音。
+        let _ = self.try_audit(workspace_id, actor_id, action_name, target, detail);
     }
 
     fn try_audit(
@@ -721,11 +755,58 @@ mod tests {
         let mut record = ApprovalRecord::new(&ws, &channel, "tsk_1", "agt_1", "shell", "x", "c1");
         record.requested_at = now_millis() - 10_000;
         store.insert_approval(&record).unwrap();
-        assert_eq!(store.expire_approvals(5_000), 1);
+        let expired = store.expire_approvals(5_000);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].id, record.id);
+        assert_eq!(expired[0].status, ApprovalStatus::Expired);
+        assert!(expired[0].decided_at.is_some());
         assert_eq!(
             store.approval(&record.id).unwrap().status,
             ApprovalStatus::Expired
         );
+        // 再跑一次：它已经不是 pending，不能再被返回（否则 Agent 会重复收到拒绝）
+        assert!(store.expire_approvals(5_000).is_empty());
+    }
+
+    #[test]
+    fn expire_approvals_is_conditional() {
+        let (store, ws, owner, channel) = seeded();
+
+        // 未超时的 pending：不能被过期
+        let fresh = ApprovalRecord::new(&ws, &channel, "tsk_fresh", "agt", "shell", "x", "c1");
+        store.insert_approval(&fresh).unwrap();
+
+        // 已超时但用户已经批准：不能被过期覆盖，也不能出现在返回里
+        let mut approved =
+            ApprovalRecord::new(&ws, &channel, "tsk_approved", "agt", "shell", "x", "c2");
+        approved.requested_at = now_millis() - 60_000;
+        store.insert_approval(&approved).unwrap();
+        store
+            .decide_approval(&approved.id, ApprovalStatus::Approved, &owner, Some("允许"))
+            .unwrap();
+
+        // 已超时且仍 pending：应该过期并被返回
+        let mut stale = ApprovalRecord::new(&ws, &channel, "tsk_stale", "agt", "shell", "x", "c3");
+        stale.requested_at = now_millis() - 60_000;
+        store.insert_approval(&stale).unwrap();
+
+        let expired = store.expire_approvals(5_000);
+        assert_eq!(expired.len(), 1, "只有超时的 pending 会被过期");
+        assert_eq!(expired[0].id, stale.id);
+
+        assert_eq!(
+            store.approval(&fresh.id).unwrap().status,
+            ApprovalStatus::Pending,
+            "没超时的审批不能被误伤"
+        );
+        let decided = store.approval(&approved.id).unwrap();
+        assert_eq!(
+            decided.status,
+            ApprovalStatus::Approved,
+            "已决定的审批不能被过期覆盖"
+        );
+        assert_eq!(decided.decided_by.as_deref(), Some(owner.as_str()));
+        assert_eq!(decided.note.as_deref(), Some("允许"));
     }
 
     #[test]

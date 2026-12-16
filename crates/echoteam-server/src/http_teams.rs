@@ -30,7 +30,7 @@ use echoteam_domain::protocol::TeamView;
 use echoteam_domain::store::TeamPatch;
 use serde::Deserialize;
 
-use crate::http::{ApiFailure, Authed};
+use crate::http::{double_option, store_failure, ApiFailure, Authed};
 use crate::permissions::Capability;
 use crate::state::AppState;
 
@@ -60,13 +60,7 @@ async fn list_members(
     Path(id): Path<String>,
 ) -> Result<Json<Vec<Member>>, ApiFailure> {
     let team = load_team(&state, &member, &id)?;
-    let members: Vec<Member> = state
-        .store
-        .team_member_ids(&team.id)
-        .into_iter()
-        .filter_map(|member_id| state.store.member(&member_id))
-        .collect();
-    Ok(Json(members))
+    Ok(Json(members_of(&state, &team.id)))
 }
 
 // ─────────────────────────── 写 ───────────────────────────
@@ -196,13 +190,7 @@ async fn add_member(
 
     // 返回最新成员列表而不是 204：客户端刚点完"加入"，下一步就要显示
     // 这个人，再发一次 GET 是多余往返。
-    let members: Vec<Member> = state
-        .store
-        .team_member_ids(&team.id)
-        .into_iter()
-        .filter_map(|member_id| state.store.member(&member_id))
-        .collect();
-    Ok(Json(members))
+    Ok(Json(members_of(&state, &team.id)))
 }
 
 async fn remove_member(
@@ -218,14 +206,7 @@ async fn remove_member(
         .remove_team_member(&team.id, &member_id)
         .map_err(store_failure)?;
 
-    Ok(Json(
-        state
-            .store
-            .team_member_ids(&team.id)
-            .into_iter()
-            .filter_map(|member_id| state.store.member(&member_id))
-            .collect(),
-    ))
+    Ok(Json(members_of(&state, &team.id)))
 }
 
 // ─────────────────────────── 内部 ───────────────────────────
@@ -243,6 +224,18 @@ fn load_team(state: &AppState, member: &Member, id: &str) -> Result<Team, ApiFai
         return Err(ApiFailure::not_found("团队不存在"));
     }
     Ok(team)
+}
+
+/// 团队的直接成员（`team_member_ids` 的 id 列表翻成完整成员）。
+///
+/// 与 `http_groups::members_of` 同形：两套端点的返回形状一致，只是主体不同。
+fn members_of(state: &AppState, team_id: &str) -> Vec<Member> {
+    state
+        .store
+        .team_member_ids(team_id)
+        .into_iter()
+        .filter_map(|member_id| state.store.member(&member_id))
+        .collect()
 }
 
 fn counts_of(state: &AppState, workspace_id: &str) -> std::collections::HashMap<String, usize> {
@@ -282,29 +275,6 @@ fn view_of(
         member_count: counts.get(&team.id).copied().unwrap_or(0),
         created_at: team.created_at,
     }
-}
-
-fn store_failure(error: echoteam_domain::store::StoreError) -> ApiFailure {
-    use echoteam_domain::store::StoreError;
-    match error {
-        StoreError::NotFound(message) => ApiFailure::not_found(message),
-        StoreError::Rejected(message) => ApiFailure::bad_request(message),
-        StoreError::Conflict(message) => ApiFailure::conflict(message),
-        other => ApiFailure::new(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "internal", other.to_string()),
-    }
-}
-
-/// 区分"字段没出现"与"字段是 null"。
-///
-/// `Option<Option<T>>` 的默认 `Deserialize` 会把两者都变成 `None`，于是
-/// "把负责人清空"这个动作在协议上就无法表达了。这个函数让 `null` 落到
-/// `Some(None)`，缺键保持 `None`。
-fn double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 #[cfg(test)]

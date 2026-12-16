@@ -41,7 +41,7 @@ pub enum Presence {
 /// 工作区内的角色。权限判定见 `echoteam-server::permissions`，
 /// 但角色作为**身份的一部分**必须存在领域模型里——否则序列化给前端时
 /// 客户端无法决定"要不要显示成员管理入口"。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     /// 工作区所有者：唯一，可转移，拥有全部权限。
@@ -49,15 +49,10 @@ pub enum Role {
     /// 管理员：可管理成员与频道，但不能删工作区。
     Admin,
     /// 普通成员：能发消息、建频道、上传附件。
+    #[default]
     Member,
     /// 访客：只能读被邀请的频道，不能建频道、不能 @ 全员。
     Guest,
-}
-
-impl Default for Role {
-    fn default() -> Self {
-        Role::Member
-    }
 }
 
 impl Role {
@@ -327,10 +322,6 @@ impl Channel {
             team_id: None,
             readonly: false,
         }
-    }
-
-    pub fn has_member(&self, member_id: &str) -> bool {
-        self.member_ids.iter().any(|m| m == member_id)
     }
 }
 

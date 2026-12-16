@@ -151,7 +151,7 @@ pub fn maybe_migrate(store: &echoteam_domain::Store, config: &Config) -> anyhow:
             let profile = m
                 .agent
                 .as_ref()
-                .map(|v| serde_json::to_string(v))
+                .map(serde_json::to_string)
                 .transpose()?;
             tx.execute(
                 "INSERT INTO members (id,workspace_id,username,display_name,kind,presence,avatar,title,\
@@ -214,14 +214,14 @@ pub fn maybe_migrate(store: &echoteam_domain::Store, config: &Config) -> anyhow:
             let mentions = msg
                 .meta
                 .get("mentions")
-                .map(|v| serde_json::to_string(v))
+                .map(serde_json::to_string)
                 .transpose()?
                 .unwrap_or_else(|| "[]".to_string());
             let agent_run = msg
                 .meta
                 .get("agent_run")
                 .filter(|v| !v.is_null())
-                .map(|v| serde_json::to_string(v))
+                .map(serde_json::to_string)
                 .transpose()?;
             let client_msg_id = msg
                 .meta

@@ -22,13 +22,12 @@ use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use echoteam_domain::model::{MessageMeta, MessageState, Presence};
+use echoteam_domain::model::{MessageState, Presence};
 use echoteam_domain::protocol::{ClientFrame, ServerFrame};
 use futures_util::{SinkExt, StreamExt};
 
 use crate::dispatch;
 use crate::releases::ClientIdentity;
-use crate::http::Authed;
 use crate::rtc;
 use crate::state::AppState;
 
@@ -70,7 +69,7 @@ pub async fn handler(
 
 async fn run(socket: WebSocket, state: AppState, member_id: String) {
     let (mut sink, mut stream) = socket.split();
-    let (conn_id, _tx, mut rx) = state.hub.register_client(&member_id);
+    let (conn_id, mut stop, mut rx) = state.hub.register_client(&member_id);
 
     // 首帧：Hello + Snapshot
     let Some(me) = state.store.member(&member_id) else {
@@ -119,6 +118,7 @@ async fn run(socket: WebSocket, state: AppState, member_id: String) {
 
     loop {
         tokio::select! {
+            _ = stop.changed() => break,
             outgoing = rx.recv() => {
                 match outgoing {
                     Some(frame) => {
@@ -138,12 +138,13 @@ async fn run(socket: WebSocket, state: AppState, member_id: String) {
                         break;
                     }
                     Ok(Some(Ok(WsMessage::Text(text)))) => {
-                        if let Err(err) = handle_client_frame(&state, conn_id, &member_id, text.as_str()).await {
-                            let _ = send_frame(&mut sink, &err).await;
+                        if let Err(err) = handle_client_frame(&state, &mut sink, conn_id, &member_id, text.as_str()).await {
+                            if matches!(&err, ServerFrame::Error { code, .. } if code == "write_failed")
+                                || send_frame(&mut sink, &err).await.is_err() { break; }
                         }
                     }
                     Ok(Some(Ok(WsMessage::Ping(payload)))) => {
-                        let _ = sink.send(WsMessage::Pong(payload)).await;
+                        if !matches!(tokio::time::timeout(IDLE_TIMEOUT, sink.send(WsMessage::Pong(payload))).await, Ok(Ok(()))) { break; }
                     }
                     Ok(Some(Ok(WsMessage::Close(_)))) | Ok(None) => break,
                     Ok(Some(Ok(_))) => {}
@@ -173,7 +174,8 @@ async fn send_frame(sink: &mut Sink, frame: &ServerFrame) -> Result<(), ()> {
     let Ok(json) = serde_json::to_string(frame) else {
         return Ok(());
     };
-    sink.send(WsMessage::Text(json.into())).await.map_err(|_| ())
+    tokio::time::timeout(IDLE_TIMEOUT, sink.send(WsMessage::Text(json.into())))
+        .await.map_err(|_| ())?.map_err(|_| ())
 }
 
 fn err(code: &str, message: impl Into<String>) -> ServerFrame {
@@ -183,6 +185,7 @@ fn err(code: &str, message: impl Into<String>) -> ServerFrame {
 /// 处理一帧客户端消息；出错时返回要回给该客户端的错误帧。
 async fn handle_client_frame(
     state: &AppState,
+    sink: &mut Sink,
     conn_id: u64,
     member_id: &str,
     raw: &str,
@@ -238,17 +241,10 @@ async fn handle_client_frame(
             state.hub.subscribe(conn_id, &visible);
             for channel_id in visible {
                 let (messages, has_more) = state.store.channel_messages(&channel_id, None, 60);
-                if let Some(last) = messages.last() {
-                    state.store.advance_read(member_id, &channel_id, last.seq);
-                }
-                state.hub.send_to_member(
-                    member_id,
-                    &ServerFrame::History {
-                        channel_id,
-                        messages,
-                        has_more,
-                    },
-                );
+                // 重订只同步历史，不代表用户看过该频道。
+                // 当前循环也是队列的消费者，批量订阅不能排队等自己。
+                let frame = ServerFrame::History { channel_id, messages, has_more };
+                send_frame(sink, &frame).await.map_err(|_| err("write_failed", "历史同步失败"))?;
             }
             state.hub.send_to_member(
                 member_id,
@@ -273,7 +269,7 @@ async fn handle_client_frame(
                 .ok_or_else(|| err("not_found", "频道不存在"))?;
             crate::permissions::ensure_workspace(&member, &channel.workspace_id)
                 .map_err(|d| err(d.code, d.message))?;
-            crate::permissions::allow_read_channel(&state, &member, &channel)
+            crate::permissions::allow_read_channel(state, &member, &channel)
                 .map_err(|d| err(d.code, d.message))?;
             let (messages, has_more) =
                 state
@@ -302,7 +298,7 @@ async fn handle_client_frame(
                 .ok_or_else(|| err("not_found", "频道不存在"))?;
             crate::permissions::ensure_workspace(&member, &channel.workspace_id)
                 .map_err(|d| err(d.code, d.message))?;
-            crate::permissions::allow_post_channel(&state, &member, &channel)
+            crate::permissions::allow_post_channel(state, &member, &channel)
                 .map_err(|d| err(d.code, d.message))?;
             let blocks = dispatch::blocks_from_input(blocks, text);
             if blocks.is_empty() {
@@ -322,40 +318,17 @@ async fn handle_client_frame(
                     return Ok(());
                 }
             }
-            let mentions = state
-                .store
-                .resolve_mentions(&member.workspace_id, &blocks);
-            let depth = match &reply_to {
-                Some(parent) => state
-                    .store
-                    .message(parent)
-                    .map(|m| m.depth + 1)
-                    .unwrap_or(0),
-                None => 0,
-            };
-            let message = state
-                .store
-                .insert_message(
-                    &member.workspace_id,
-                    &channel_id,
-                    member_id,
-                    blocks.clone(),
-                    MessageState::Final,
-                    echoteam_domain::store::NewMessage {
-                        reply_to: reply_to.clone(),
-                        meta: MessageMeta {
-                            client_msg_id: client_msg_id.clone(),
-                            mentions,
-                            agent_run: None,
-                        },
-                        depth,
-                    },
-                )
-                .map_err(|e| err("store", e.to_string()))?;
-            let att = dispatch::attachment_ids(&blocks);
-            if !att.is_empty() {
-                state.store.bind_attachments(&message.id, &att);
-            }
+            // 落库 + 收尾（解析 @ / 深度 / 附件 / 读游标 / 广播 / 唤醒 Agent）
+            // 走 `dispatch::commit_message`：与 HTTP 发送路径共用同一份。
+            let message = dispatch::commit_message(
+                state,
+                &member,
+                &channel,
+                &blocks,
+                reply_to.clone(),
+                client_msg_id.clone(),
+            )
+            .map_err(|e| err("store", e.to_string()))?;
             if let Some(cid) = client_msg_id {
                 state.hub.send_to_member(
                     member_id,
@@ -365,11 +338,6 @@ async fn handle_client_frame(
                     },
                 );
             }
-            state
-                .store
-                .advance_read(member_id, &channel_id, message.seq);
-            dispatch::announce_message(state, &message);
-            dispatch::wake_agents(state, &channel, &message);
             state.store.audit(
                 Some(&member.workspace_id),
                 Some(member_id),
@@ -394,7 +362,7 @@ async fn handle_client_frame(
                 .store
                 .channel(&message.channel_id)
                 .ok_or_else(|| err("not_found", "频道不存在"))?;
-            crate::permissions::allow_post_channel(&state, &member, &channel)
+            crate::permissions::allow_post_channel(state, &member, &channel)
                 .map_err(|d| err(d.code, d.message))?;
             validate_encryption(&channel, &blocks).map_err(|m| err("bad_request", m))?;
             let mentions = state.store.resolve_mentions(&member.workspace_id, &blocks);
@@ -474,7 +442,7 @@ async fn handle_client_frame(
                 .ok_or_else(|| err("not_found", "频道不存在"))?;
             crate::permissions::ensure_workspace(&member, &channel.workspace_id)
                 .map_err(|d| err(d.code, d.message))?;
-            crate::permissions::allow_read_channel(&state, &member, &channel)
+            crate::permissions::allow_read_channel(state, &member, &channel)
                 .map_err(|d| err(d.code, d.message))?;
             rtc::start(state, &member, &channel, &kind).map_err(|m| err("call_failed", m))?;
             Ok(())
@@ -568,13 +536,6 @@ fn validate_encryption(
         return Err("非加密频道不接受密文块（接收方没有密钥）".into());
     }
     Ok(())
-}
-
-/// `Authed` 在本模块未被直接用作提取器（WS 握手自己解析 token），
-/// 这里显式引用一次以说明"两者用同一套令牌校验"。
-#[allow(dead_code)]
-fn _uses_same_auth(a: Authed) -> String {
-    a.member.id
 }
 
 #[cfg(test)]

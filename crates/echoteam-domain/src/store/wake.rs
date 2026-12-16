@@ -160,8 +160,10 @@ mod tests {
     fn insert(store: &Store, ws: &str, channel: &str, sender: &str, text: &str) -> Message {
         let blocks = vec![Block::text(text)];
         let mentions = store.resolve_mentions(ws, &blocks);
-        let mut meta = MessageMeta::default();
-        meta.mentions = mentions;
+        let meta = MessageMeta {
+            mentions,
+            ..Default::default()
+        };
         store
             .insert_message(ws, channel, sender, blocks, MessageState::Final, super::super::messages::NewMessage {
                 meta,

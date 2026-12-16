@@ -331,22 +331,19 @@ async fn list_identities(
     State(state): State<AppState>,
     Authed { member }: Authed,
 ) -> Json<Vec<IdentityView>> {
-    // 只返回本工作区成员的公钥
-    let members = state.store.members_of(&member.workspace_id, true);
-    let list = members
-        .into_iter()
-        .filter_map(|m| {
-            state
-                .store
-                .e2ee_identity(&m.id)
-                .map(|(public_key, updated_at)| IdentityView {
-                    member_id: m.id,
-                    public_key,
-                    updated_at,
-                })
-        })
-        .collect();
-    Json(list)
+    // 只返回本工作区成员的公钥（一次 JOIN 查完，不逐个成员问一遍）
+    Json(
+        state
+            .store
+            .e2ee_identities(&member.workspace_id)
+            .into_iter()
+            .map(|(member_id, public_key, updated_at)| IdentityView {
+                member_id,
+                public_key,
+                updated_at,
+            })
+            .collect(),
+    )
 }
 
 #[derive(Deserialize)]

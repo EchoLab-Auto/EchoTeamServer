@@ -178,9 +178,7 @@ impl ReleaseStore {
     /// 重复登记（同 version + platform + arch）会**覆盖**旧记录：重新打一次包
     /// 换个文件名重发是常见操作，报错反而要人多做一步删除。
     pub fn publish(&self, entry: ReleaseEntry) -> Result<ReleaseEntry, String> {
-        if let Err(e) = validate_version(&entry.version) {
-            return Err(e);
-        }
+        validate_version(&entry.version)?;
         if entry.file.is_empty() && entry.kind != "web" {
             return Err("非 web 形态必须指定文件名".to_string());
         }

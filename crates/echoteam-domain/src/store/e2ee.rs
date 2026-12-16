@@ -46,19 +46,24 @@ pub struct WrappedKey {
 }
 
 impl Store {
-    /// E2EE 身份公钥（成员级；`None` = 该成员还没上传过）。
+    /// 某工作区内**已上传公钥**的成员：`(member_id, public_key, updated_at)`。
+    ///
+    /// 一次 JOIN 查完而不是"先列成员、再逐个问公钥"——后者是 O(成员数) 条 SQL，
+    /// 而这个端点在客户端启动时就会调。
     ///
     /// 这张表由 `ensure_table` 在启动时补建，而不是写进 `SCHEMA`：它是
     /// "可选能力"（不启用 E2EE 的部署根本不需要它），放进主 schema 会让
-    /// 只想跑 IM 的人也多一张空表。
-    pub fn e2ee_identity(&self, member_id: &str) -> Option<(String, i64)> {
-        self.query_one(
-            "SELECT public_key, updated_at FROM e2ee_identities WHERE member_id = ?1",
-            [member_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+    /// 只想跑 IM 的人也多一张空表。表不存在时这里返回空列表（与"没人上传过"
+    /// 同义）。
+    pub fn e2ee_identities(&self, workspace_id: &str) -> Vec<(String, String, i64)> {
+        self.query_all(
+            "SELECT i.member_id, i.public_key, i.updated_at \
+             FROM e2ee_identities i JOIN members m ON m.id = i.member_id \
+             WHERE m.workspace_id = ?1 ORDER BY m.created_at",
+            [workspace_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .ok()
-        .flatten()
+        .unwrap_or_default()
     }
 
     pub fn put_e2ee_identity(&self, member_id: &str, public_key: &str) -> Result<i64, StoreError> {

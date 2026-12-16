@@ -77,13 +77,18 @@ fn broadcast_state(state: &AppState, record: &CallRecord) {
         .send_to_members(&members, &ServerFrame::CallState { call: view(record) });
 }
 
+fn validate_kind(kind: &str) -> Result<(), String> {
+    match kind {
+        "audio" | "video" => Ok(()),
+        _ => Err("kind 必须是 audio 或 video".into()),
+    }
+}
+
 /// 发起通话。
 pub fn start(state: &AppState, caller: &echoteam_domain::model::Member, channel: &Channel, kind: &str)
     -> Result<CallRecord, String>
 {
-    if kind != "audio" && kind != "video" {
-        return Err("kind 必须是 audio 或 video".to_string());
-    }
+    validate_kind(kind)?;
     if let Some(existing) = state.store.active_call_of_channel(&channel.id) {
         return Err(format!("该频道已有一通进行中的通话（{}）", existing.id));
     }
@@ -253,10 +258,10 @@ mod tests {
 
     #[test]
     fn reject_unknown_kind() {
-        // start 需要 AppState，这里只校验参数分支的语义前提
-        assert!("audio" == "audio");
-        assert_ne!("screen", "audio");
-        assert_ne!("screen", "video");
+        for kind in ["screen", "", "Audio", "video "] {
+            assert!(validate_kind(kind).is_err(), "{kind:?}");
+        }
+        for kind in ["audio", "video"] { assert_eq!(validate_kind(kind), Ok(())); }
     }
 
     #[test]

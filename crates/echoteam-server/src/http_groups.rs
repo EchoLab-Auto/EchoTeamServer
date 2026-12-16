@@ -23,7 +23,7 @@ use echoteam_domain::model::Member;
 use echoteam_domain::protocol::GroupView;
 use serde::Deserialize;
 
-use crate::http::{require, ApiFailure, Authed};
+use crate::http::{require, store_failure, ApiFailure, Authed};
 use crate::permissions::Capability;
 use crate::state::AppState;
 
@@ -224,19 +224,5 @@ fn view_of(
         description: group.description.clone(),
         member_count: counts.get(&group.id).copied().unwrap_or(0),
         created_at: group.created_at,
-    }
-}
-
-fn store_failure(error: echoteam_domain::store::StoreError) -> ApiFailure {
-    use echoteam_domain::store::StoreError;
-    match error {
-        StoreError::NotFound(message) => ApiFailure::not_found(message),
-        StoreError::Rejected(message) => ApiFailure::bad_request(message),
-        StoreError::Conflict(message) => ApiFailure::conflict(message),
-        other => ApiFailure::new(
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            other.to_string(),
-        ),
     }
 }

@@ -3,6 +3,8 @@
 //! 可见性规则只在这里定义一次（[`Store::visible_channels`]），HTTP 与 WS 两侧
 //! 都调它——M0 曾把规则散在两处，私有频道一度在前端泄露过。
 
+use std::collections::HashMap;
+
 use rusqlite::Row;
 
 use crate::id::now_millis;
@@ -61,15 +63,32 @@ impl Store {
         .unwrap_or_default()
     }
 
-    pub fn channel_member_count(&self, channel_id: &str) -> usize {
-        self.query_one(
-            "SELECT COUNT(*) FROM channel_members WHERE channel_id = ?1",
-            [channel_id],
-            |row| Ok(row.get::<_, i64>(0)? as usize),
-        )
-        .ok()
-        .flatten()
-        .unwrap_or(0)
+    /// 给一批频道一次性填好 `member_ids`。
+    ///
+    /// 逐频道调 `channel_member_ids` 就是 N+1：`visible_channels` 在每次
+    /// 频道列表 / 未读汇总 / WS 快照时都会跑，频道多时白付 O(频道数) 条 SQL。
+    fn fill_channel_members(&self, channels: &mut [Channel]) {
+        if channels.is_empty() {
+            return;
+        }
+        let ids: Vec<&str> = channels.iter().map(|c| c.id.as_str()).collect();
+        let ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into());
+        let rows: Vec<(String, String)> = self
+            .query_all(
+                "SELECT channel_id, member_id FROM channel_members \
+                 WHERE channel_id IN (SELECT value FROM json_each(?1)) \
+                 ORDER BY channel_id, joined_at",
+                rusqlite::params![ids_json],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap_or_default();
+        let mut by_channel: HashMap<String, Vec<String>> = HashMap::new();
+        for (channel_id, member_id) in rows {
+            by_channel.entry(channel_id).or_default().push(member_id);
+        }
+        for ch in channels.iter_mut() {
+            ch.member_ids = by_channel.remove(&ch.id).unwrap_or_default();
+        }
     }
 
     pub fn is_channel_member(&self, channel_id: &str, member_id: &str) -> bool {
@@ -95,12 +114,11 @@ impl Store {
         //
         // 为什么不在 SQL 里做完整判定：授权涉及"成员 → 团队/用户组 → 频道"
         // 三段关系，写成 SQL 会是一坨嵌套 EXISTS，而它必须与 Rust 侧的
-        // `can_read` **永远一致**——不一致的方向是泄露。所以这里只筛掉
-        // "肯定不可能"的（归档），剩下的逐条问 `can_read`。
+        // `check_read` **永远一致**——不一致的方向是泄露。所以这里只筛掉
+        // "肯定不可能"的（归档），剩下的逐条走 `check_read_with`。
         //
-        // 代价是每个候选频道一次授权查询（`granted_channel_ids` 内部按成员
-        // 缓存过主体集合，但每个频道仍各查一次）。频道数量在 IM 里是几十到
-        // 几百，这个开销是毫秒级。
+        // 代价是每个候选频道一次 `check_read_with`（授权表本身在循环外查一次，
+        // 逐频道只做内存查表）。频道数量在 IM 里是几十到几百，这个开销是毫秒级。
         let mut list = self
             .query_all(
                 &format!(
@@ -111,13 +129,16 @@ impl Store {
                 map_channel,
             )
             .unwrap_or_default();
-        for ch in list.iter_mut() {
-            ch.member_ids = self.channel_member_ids(&ch.id);
-        }
-        // 归档频道对管理员仍可见（管理面要能改回来），所以上面只筛 archived=0，
-        // 这里对管理员再放回归档的那些。普通成员看不到归档频道（与原行为一致）。
+        // 一次批量查完成员列表，不逐频道各查一次（之前是 N+1）。
+        self.fill_channel_members(&mut list);
+        // 归档频道不出现在列表里（SQL 已滤掉 archived=1）。管理员凭 id 仍能直读：
+        // `channel_for_read` → `check_read` 的 archived 分支对 manager 放行——
+        // 归档该让历史消息"不在侧栏"，而不是"再也读不到"。
         if let Some(member) = self.member(member_id) {
-            list.retain(|channel| self.can_read(&member, channel));
+            // 授权表**只查一次**：`can_read` 逐频道各查一遍的话，一次列表
+            // 就是 `频道数 × (1 + 团队数 + 用户组数)` 条 SQL。
+            let grants = self.granted_channel_ids(&member.id);
+            list.retain(|channel| self.check_read_with(&member, channel, Some(&grants)).is_ok());
         } else {
             // 成员不存在：只给公开频道（与原 SQL 的兜底一致）
             list.retain(|channel| channel.kind == ChannelKind::Public);
@@ -142,9 +163,7 @@ impl Store {
                 map_channel,
             )
             .unwrap_or_default();
-        for ch in list.iter_mut() {
-            ch.member_ids = self.channel_member_ids(&ch.id);
-        }
+        self.fill_channel_members(&mut list);
         list
     }
 
@@ -273,23 +292,6 @@ impl Store {
             return Err(StoreError::NotFound(format!("频道 {}", channel.id)));
         }
         Ok(())
-    }
-
-    /// 某团队名下的频道（含归档，管理面要看全）。
-    pub fn channels_of_team(&self, team_id: &str) -> Vec<Channel> {
-        let mut list = self
-            .query_all(
-                &format!(
-                    "SELECT {CHANNEL_COLS} FROM channels WHERE team_id = ?1 ORDER BY created_at"
-                ),
-                [team_id],
-                map_channel,
-            )
-            .unwrap_or_default();
-        for ch in list.iter_mut() {
-            ch.member_ids = self.channel_member_ids(&ch.id);
-        }
-        list
     }
 
     /// 把团队成员一次性加进频道，返回**新加入**的成员 id。

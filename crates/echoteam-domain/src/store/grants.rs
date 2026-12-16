@@ -133,40 +133,44 @@ impl Store {
     ///
     /// 一次查完而不是逐频道问：`visible_channels` 要给每个候选频道判一次，
     /// N+1 次查询在频道多时相当可观。
-    fn granted_channel_ids(&self, member_id: &str) -> HashMap<String, ChannelPermission> {
+    pub(super) fn granted_channel_ids(
+        &self,
+        member_id: &str,
+    ) -> HashMap<String, ChannelPermission> {
         // 该成员所在的主体集合：自己 + 所有团队 + 所有用户组。
-        let mut subjects: Vec<(GrantSubject, String)> =
-            vec![(GrantSubject::Member, member_id.to_string())];
-        for team_id in self.teams_of_member(member_id) {
-            subjects.push((GrantSubject::Team, team_id));
-        }
-        for group_id in self.groups_of_member(member_id) {
-            subjects.push((GrantSubject::Group, group_id));
-        }
+        // 三个来源合成**一条** SQL（json_each 展开），查询次数不随团队/用户组
+        // 数量增长——`visible_channels` / `unread_summary` 每条新消息 × 每个
+        // 在线成员都会走一遍，按主体逐个查就是另一处 N+1。
+        let teams_json = serde_json::to_string(&self.teams_of_member(member_id))
+            .unwrap_or_else(|_| "[]".into());
+        let groups_json = serde_json::to_string(&self.groups_of_member(member_id))
+            .unwrap_or_else(|_| "[]".into());
+        let rows: Vec<(String, String)> = self
+            .query_all(
+                "SELECT channel_id, permission FROM channel_grants \
+                 WHERE (subject_kind = 'member' AND subject_id = ?1) \
+                    OR (subject_kind = 'team' \
+                        AND subject_id IN (SELECT value FROM json_each(?2))) \
+                    OR (subject_kind = 'group' \
+                        AND subject_id IN (SELECT value FROM json_each(?3)))",
+                rusqlite::params![member_id, teams_json, groups_json],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap_or_default();
 
         let mut best: HashMap<String, ChannelPermission> = HashMap::new();
-        for (kind, id) in subjects {
-            let grants: Vec<(String, String)> = self
-                .query_all(
-                    "SELECT channel_id, permission FROM channel_grants \
-                     WHERE subject_kind = ?1 AND subject_id = ?2",
-                    rusqlite::params![kind.as_str(), id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .unwrap_or_default();
-            for (channel_id, raw) in grants {
-                let Some(permission) = ChannelPermission::parse(&raw) else {
-                    continue;
-                };
-                // 同一频道可能从多个主体各得一份授权：取最高的那个
-                best.entry(channel_id)
-                    .and_modify(|existing| {
-                        if permission > *existing {
-                            *existing = permission;
-                        }
-                    })
-                    .or_insert(permission);
-            }
+        for (channel_id, raw) in rows {
+            let Some(permission) = ChannelPermission::parse(&raw) else {
+                continue;
+            };
+            // 同一频道可能从多个主体各得一份授权：取最高的那个
+            best.entry(channel_id)
+                .and_modify(|existing| {
+                    if permission > *existing {
+                        *existing = permission;
+                    }
+                })
+                .or_insert(permission);
         }
         best
     }
@@ -186,6 +190,20 @@ impl Store {
         member: &Member,
         channel: &Channel,
     ) -> Result<(), Denial> {
+        self.check_read_with(member, channel, None)
+    }
+
+    /// [`Store::check_read`] 的实体：`grants` 已由调用方算好时直接传进来，
+    /// 省掉"每个频道各查一遍授权表"。
+    ///
+    /// `visible_channels` 是"一次判一串频道"的路径：不预取的话，列表长度是
+    /// `频道数 ×（1 + 团队数 + 用户组数）` 条 SQL。判定规则本身仍然只有这一份。
+    pub(super) fn check_read_with(
+        &self,
+        member: &Member,
+        channel: &Channel,
+        grants: Option<&HashMap<String, ChannelPermission>>,
+    ) -> Result<(), Denial> {
         if member.disabled {
             return Err(Denial::new("account_disabled", "该账号已被停用"));
         }
@@ -198,7 +216,11 @@ impl Store {
         if channel.member_ids.iter().any(|id| id == &member.id) {
             return Ok(());
         }
-        if self.granted_channel_ids(&member.id).contains_key(&channel.id) {
+        let granted = match grants {
+            Some(table) => table.contains_key(&channel.id),
+            None => self.granted_channel_ids(&member.id).contains_key(&channel.id),
+        };
+        if granted {
             return Ok(());
         }
         Err(Denial::new("not_member", "你不在该频道中"))
@@ -284,26 +306,6 @@ impl Store {
     pub fn can_manage_channel(&self, member: &Member, channel: &Channel) -> bool {
         self.check_manage_channel(member, channel).is_ok()
     }
-
-    /// 该成员能否把别人加进这个频道。
-    ///
-    /// 与 `can_manage_channel` 不同：普通成员在自己所在的频道里也能拉人
-    /// （IM 的常规做法）。这里只拦"既不是成员、也没有写权限"的情况。
-    pub fn can_invite_to_channel(&self, member: &Member, channel: &Channel) -> bool {
-        if member.disabled {
-            return false;
-        }
-        if member.role.is_manager() {
-            return true;
-        }
-        if channel.member_ids.iter().any(|id| id == &member.id) {
-            return true;
-        }
-        self.granted_channel_ids(&member.id)
-            .get(&channel.id)
-            .map(|permission| *permission >= ChannelPermission::Write)
-            .unwrap_or(false)
-    }
 }
 
 /// 一次拒绝：机器可读的原因码 + 人能读懂的一句话。
@@ -365,6 +367,49 @@ mod tests {
         assert!(store.can_post(&admin, &channel));
         assert!(!store.can_read(&bob, &channel), "不在频道里的普通成员看不到");
         assert!(!store.can_post(&bob, &channel));
+    }
+
+    #[test]
+    fn visible_channels_也认授权_与单条判定同一口径() {
+        let (store, ws, admin, bob, _, secret) = setup();
+        let public = store
+            .create_channel(&ws.id, "random", ChannelKind::Public, vec![])
+            .expect("建公开频道");
+        let ids_of = |member_id: &str| -> Vec<String> {
+            store
+                .visible_channels(&ws.id, member_id)
+                .into_iter()
+                .map(|c| c.id)
+                .collect()
+        };
+
+        // 未授权：bob 只看得见公开频道
+        assert!(ids_of(&bob.id).contains(&public.id));
+        assert!(!ids_of(&bob.id).contains(&secret.id));
+
+        // 一条只读授权之后，secret 必须出现在列表里（列表口径 = 单条判定）
+        store
+            .add_channel_grant(
+                &secret.id,
+                GrantSubject::Member,
+                &bob.id,
+                ChannelPermission::Read,
+            )
+            .expect("授权");
+        assert!(ids_of(&bob.id).contains(&secret.id), "有授权就该出现在列表里");
+        // admin 是频道成员：始终在
+        assert!(ids_of(&admin.id).contains(&secret.id));
+
+        // 撤回后立即从列表消失
+        store
+            .remove_channel_grant(
+                &secret.id,
+                GrantSubject::Member,
+                &bob.id,
+                ChannelPermission::Read,
+            )
+            .expect("撤回");
+        assert!(!ids_of(&bob.id).contains(&secret.id));
     }
 
     #[test]

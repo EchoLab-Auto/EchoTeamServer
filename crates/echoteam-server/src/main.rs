@@ -233,6 +233,11 @@ async fn static_cache_policy(request: Request, next: Next) -> Response {
 }
 
 /// 审批超时清扫：pending 太久没人处理时自动拒绝，Agent 才不会被永久挂住。
+///
+/// `expire_approvals` 返回的是**本次真正从 pending 转成 expired 的记录**
+/// （条件更新 + `RETURNING`），直接对它们发拒绝帧即可：不用再把全部工作区的
+/// 审批拉一遍、按 `decided_at` 的 10 秒窗口猜"谁刚过期"（每次都要读全表，
+/// 重启/多实例时还会重复通知）。
 fn spawn_approval_reaper(state: AppState) {
     let timeout_ms = state.config.approval_timeout_secs * 1000;
     tokio::spawn(async move {
@@ -240,34 +245,23 @@ fn spawn_approval_reaper(state: AppState) {
         loop {
             ticker.tick().await;
             let expired = state.store.expire_approvals(timeout_ms);
-            if expired == 0 {
+            if expired.is_empty() {
                 continue;
             }
             // 通知对应 Agent：被拒绝（超时等同拒绝）
-            for ws in state.store.workspaces() {
-                for record in state.store.approvals_of(&ws.id, None) {
-                    if record.status != echoteam_domain::store::ApprovalStatus::Expired {
-                        continue;
-                    }
-                    // 只在"刚过期"的窗口里重发一次（10 秒内），避免反复打扰
-                    if let Some(decided) = record.decided_at {
-                        if echoteam_domain::id::now_millis() - decided > 10_000 {
-                            continue;
-                        }
-                        state.hub.send_to_agent(
-                            &record.agent_id,
-                            &echoteam_domain::AgentOutbound::ApprovalDecision {
-                                task_id: record.task_id.clone(),
-                                call_id: record.call_id.clone(),
-                                approved: false,
-                                note: Some("审批超时，视为拒绝".to_string()),
-                                decided_by: None,
-                            },
-                        );
-                    }
-                }
+            for record in &expired {
+                state.hub.send_to_agent(
+                    &record.agent_id,
+                    &echoteam_domain::AgentOutbound::ApprovalDecision {
+                        task_id: record.task_id.clone(),
+                        call_id: record.call_id.clone(),
+                        approved: false,
+                        note: Some("审批超时，视为拒绝".to_string()),
+                        decided_by: None,
+                    },
+                );
             }
-            tracing::info!(count = expired, "审批超时已置为过期");
+            tracing::info!(count = expired.len(), "审批超时已置为过期");
         }
     });
 }

@@ -23,7 +23,8 @@ use crate::model::{Block, Message, MessageMeta, MessageState};
 use super::{json_col, to_json, Store, StoreError};
 
 const MESSAGE_COLS: &str = "id, channel_id, seq, sender_id, blocks, state, created_at, \
-                            updated_at, reply_to, agent_run, mentions, depth, edited_at, deleted_at";
+                            updated_at, reply_to, agent_run, mentions, depth, edited_at, deleted_at, \
+                            client_msg_id";
 
 fn map_message(row: &Row<'_>) -> Result<Message, StoreError> {
     let blocks_json: String = row.get(4)?;
@@ -49,7 +50,7 @@ fn map_message(row: &Row<'_>) -> Result<Message, StoreError> {
         meta: MessageMeta {
             agent_run: json_col(row, 9)?,
             mentions,
-            client_msg_id: None, // 需要时由 insert_message 的调用方另行读取
+            client_msg_id: row.get(14)?,
         },
         depth: row.get::<_, i64>(11)? as i32,
         edited_at: row.get(12)?,
@@ -70,24 +71,13 @@ impl Store {
     // ───────────────── 读 ─────────────────
 
     pub fn message(&self, id: &str) -> Option<Message> {
-        let mut msg = self
-            .query_one(
-                &format!("SELECT {MESSAGE_COLS} FROM messages WHERE id = ?1"),
-                [id],
-                map_message,
-            )
-            .ok()
-            .flatten()?;
-        msg.meta.client_msg_id = self
-            .query_one(
-                "SELECT client_msg_id FROM messages WHERE id = ?1",
-                [id],
-                |row| Ok(row.get::<_, Option<String>>(0)?),
-            )
-            .ok()
-            .flatten()
-            .flatten();
-        Some(msg)
+        self.query_one(
+            &format!("SELECT {MESSAGE_COLS} FROM messages WHERE id = ?1"),
+            [id],
+            map_message,
+        )
+        .ok()
+        .flatten()
     }
 
     /// 频道内消息，升序。
@@ -122,19 +112,6 @@ impl Store {
         }
         rows.reverse();
         (rows, has_more)
-    }
-
-    /// 某消息之后的所有消息（重连补拉用）。
-    pub fn messages_after(&self, channel_id: &str, after_seq: u64, limit: usize) -> Vec<Message> {
-        self.query_all(
-            &format!(
-                "SELECT {MESSAGE_COLS} FROM messages WHERE channel_id = ?1 AND seq > ?2 \
-                 ORDER BY seq ASC LIMIT ?3"
-            ),
-            rusqlite::params![channel_id, after_seq as i64, limit.clamp(1, 500) as i64],
-            map_message,
-        )
-        .unwrap_or_default()
     }
 
     /// 某条消息的全部回复（线程视图）。
@@ -425,34 +402,59 @@ impl Store {
         }
     }
 
-    /// 工作区内所有频道的未读汇总（侧栏一次拉完，避免 N+1 次请求）。
     /// 工作区里所有可见频道的未读汇总：`(channel_id, count, first_unread_seq)`。
+    ///（侧栏一次拉完，避免 N+1 次请求。）
     ///
-    /// 一次聚合查询就拿到三样东西。`first_seq` 是关键：前端点红点要跳到
-    /// "第一条未读"，若分两步（先汇总再逐频道查 MIN(seq)）就是 O(频道数) 次
-    /// 查询——而这条路径在"每条新消息 × 每个在线成员"上，必须能扛住频次。
+    /// **可见性只认 [`Store::visible_channels`]**——与频道列表 / 搜索 / WS
+    /// 快照同一口径：成员、直接授权、团队授权、用户组授权都算数；授权撤销、
+    /// 被移出私有频道、频道归档、账号停用都会立刻从这里消失。之前这里自己
+    /// 写了一份 `kind = 'public' OR EXISTS channel_members` 的 SQL，和列表
+    /// 口径对不上——"有授权能读到消息，未读却永远 0"、"归档了红点还在"。
+    /// 现在不再有第二份规则：候选频道直接取 `visible_channels` 的结果。
     ///
-    /// `MIN(m.seq)` 在 LEFT JOIN 无匹配时为 NULL，这里映射成 0（= 没有未读）。
+    /// 仍然是**一次聚合查询**：`visible_channels` 内部的授权表/成员列表都已
+    /// 批量取（查询数不随频道数增长），这里再用一条 SQL 拿全部可见频道的
+    /// `COUNT` + `MIN(seq)`——不是逐频道调 `unread()` 的 N+1。
+    ///
+    /// 没有未读的可见频道也返回一条 `count = 0, first_seq = 0`：汇总帧是
+    /// 全量替换，客户端靠它把已经消掉的红点清掉。
     pub fn unread_summary(&self, workspace_id: &str, member_id: &str) -> Vec<(String, u64, u64)> {
-        self.query_all(
-            "SELECT c.id, COUNT(m.id), MIN(m.seq) FROM channels c \
-             LEFT JOIN read_cursors r ON r.channel_id = c.id AND r.member_id = ?2 \
-             LEFT JOIN messages m ON m.channel_id = c.id AND m.seq > COALESCE(r.seq, 0) \
-                  AND m.sender_id != ?2 AND m.state != 'deleted' \
-             WHERE c.workspace_id = ?1 \
-               AND (c.kind = 'public' OR EXISTS (SELECT 1 FROM channel_members cm \
-                    WHERE cm.channel_id = c.id AND cm.member_id = ?2)) \
-             GROUP BY c.id",
-            rusqlite::params![workspace_id, member_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)? as u64,
-                    row.get::<_, Option<i64>>(2)?.unwrap_or(0) as u64,
-                ))
-            },
-        )
-        .unwrap_or_default()
+        let visible = self.visible_channels(workspace_id, member_id);
+        if visible.is_empty() {
+            return Vec::new();
+        }
+        let ids: Vec<&str> = visible.iter().map(|c| c.id.as_str()).collect();
+        let ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into());
+        let rows: Vec<(String, u64, u64)> = self
+            .query_all(
+                "SELECT m.channel_id, COUNT(*), MIN(m.seq) FROM messages m \
+                 LEFT JOIN read_cursors r ON r.channel_id = m.channel_id \
+                      AND r.member_id = ?2 \
+                 WHERE m.channel_id IN (SELECT value FROM json_each(?1)) \
+                   AND m.seq > COALESCE(r.seq, 0) \
+                   AND m.sender_id != ?2 AND m.state != 'deleted' \
+                 GROUP BY m.channel_id",
+                rusqlite::params![ids_json, member_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)? as u64,
+                        row.get::<_, Option<i64>>(2)?.unwrap_or(0) as u64,
+                    ))
+                },
+            )
+            .unwrap_or_default();
+        let mut by_channel: std::collections::HashMap<String, (u64, u64)> =
+            rows.into_iter().map(|(id, c, f)| (id, (c, f))).collect();
+        // 以可见频道为准（顺序也沿用频道列表：DM 在前、按活跃时间倒序），
+        // 没有任何未读的补 (0, 0)。
+        visible
+            .into_iter()
+            .map(|c| {
+                let (count, first) = by_channel.remove(&c.id).unwrap_or((0, 0));
+                (c.id, count, first)
+            })
+            .collect()
     }
 
     /// 搜索消息。
@@ -639,7 +641,7 @@ mod tests {
             .insert_message(&ws, &private.id, &owner, vec![Block::text("部署密钥在这里")], MessageState::Final, NewMessage::default())
             .unwrap();
 
-        let only_general = store.search_messages(&[general.clone()], "部署", 10);
+        let only_general = store.search_messages(std::slice::from_ref(&general), "部署", 10);
         assert_eq!(only_general.len(), 1);
         assert!(only_general[0].plain_text().contains("文档"));
 
@@ -673,5 +675,118 @@ mod tests {
             .unwrap();
         let found = store.message_by_client_id(&channel, "local-1").unwrap();
         assert_eq!(found.id, msg.id);
+        assert_eq!(found.meta.client_msg_id.as_deref(), Some("local-1"));
+        // `message()` 现在一次查询就把 client_msg_id 带回来（之前是二次查询）
+        assert_eq!(
+            store.message(&msg.id).unwrap().meta.client_msg_id.as_deref(),
+            Some("local-1")
+        );
+    }
+
+    /// 未读汇总必须与 `visible_channels` 同一口径：授权（直接 / 团队）、
+    /// 授权撤销、成员进出私有频道，都要同步反映到未读汇总里。
+    #[test]
+    fn unread_summary_matches_visible_channels() {
+        use crate::model::{ChannelPermission, GrantSubject};
+
+        let (store, ws, owner, general) = setup();
+        let bob = crate::model::Member::new_human("bob", "Bob").in_workspace(&ws);
+        store.add_member(&bob).unwrap();
+        let secret = store
+            .create_channel(&ws, "secret", ChannelKind::Private, vec![owner.clone()])
+            .unwrap();
+        for text in ["s1", "s2"] {
+            store
+                .insert_message(&ws, &secret.id, &owner, vec![Block::text(text)], MessageState::Final, NewMessage::default())
+                .unwrap();
+        }
+
+        let has = |member_id: &str, channel_id: &str| -> Option<(u64, u64)> {
+            store
+                .unread_summary(&ws, member_id)
+                .into_iter()
+                .find(|(id, _, _)| id == channel_id)
+                .map(|(_, count, first)| (count, first))
+        };
+
+        // 可见但没有未读的频道也要在汇总里（count=0），客户端靠它清红点
+        assert_eq!(has(&bob.id, &general), Some((0, 0)), "公开频道可见，未读为 0");
+        // 不是成员、也没有授权：列表看不到 -> 未读汇总里也不能有（否则泄露私有频道）
+        assert_eq!(has(&bob.id, &secret.id), None);
+        assert!(store.visible_channels(&ws, &bob.id).iter().all(|c| c.id != secret.id));
+
+        // 直接授 read 后：列表可见，未读汇总同时出现，且 count/first_seq 准确
+        store
+            .add_channel_grant(&secret.id, GrantSubject::Member, &bob.id, ChannelPermission::Read)
+            .unwrap();
+        assert!(store.visible_channels(&ws, &bob.id).iter().any(|c| c.id == secret.id));
+        assert_eq!(has(&bob.id, &secret.id), Some((2, 1)), "授权后能读 -> 未读必须算出来");
+
+        // 撤回授权：立即从列表和未读汇总一起消失
+        store
+            .remove_channel_grant(&secret.id, GrantSubject::Member, &bob.id, ChannelPermission::Read)
+            .unwrap();
+        assert_eq!(has(&bob.id, &secret.id), None);
+        assert!(store.visible_channels(&ws, &bob.id).iter().all(|c| c.id != secret.id));
+
+        // 团队授权同样生效；退出团队就不再算数
+        let team = store.create_team(&ws, "研发", None).unwrap();
+        store.add_team_member(&team.id, &bob.id).unwrap();
+        store
+            .add_channel_grant(&secret.id, GrantSubject::Team, &team.id, ChannelPermission::Read)
+            .unwrap();
+        assert_eq!(has(&bob.id, &secret.id), Some((2, 1)), "团队授权 -> 未读跟着出来");
+        store.remove_team_member(&team.id, &bob.id).unwrap();
+        assert_eq!(has(&bob.id, &secret.id), None, "退出团队 -> 未读立即消失");
+
+        // 被加进私有频道 = 成员可见；被移出后可见性和未读一起消失
+        store.add_channel_members(&secret.id, std::slice::from_ref(&bob.id)).unwrap();
+        assert_eq!(has(&bob.id, &secret.id), Some((2, 1)));
+        store.remove_channel_member(&secret.id, &bob.id).unwrap();
+        assert_eq!(has(&bob.id, &secret.id), None);
+
+        // 自己的消息不算未读（在可读的前提下）
+        store.add_channel_members(&secret.id, std::slice::from_ref(&bob.id)).unwrap();
+        store
+            .insert_message(&ws, &secret.id, &bob.id, vec![Block::text("mine")], MessageState::Final, NewMessage::default())
+            .unwrap();
+        assert_eq!(has(&bob.id, &secret.id), Some((2, 1)), "自己发的不计入未读");
+    }
+
+    /// 归档、停用这类"不查授权表也会变"的状态，未读汇总同样以
+    /// `visible_channels` 为准，不能残留红点。
+    #[test]
+    fn unread_summary_hides_archived_channels_and_disabled_members() {
+        let (store, ws, owner, general) = setup();
+        let bob = crate::model::Member::new_human("bob", "Bob").in_workspace(&ws);
+        store.add_member(&bob).unwrap();
+        store
+            .insert_message(&ws, &general, &owner, vec![Block::text("hi")], MessageState::Final, NewMessage::default())
+            .unwrap();
+
+        let has = |member_id: &str| -> bool {
+            store.unread_summary(&ws, member_id).iter().any(|(id, _, _)| id == &general)
+        };
+        assert!(has(&bob.id), "未归档时在汇总里");
+
+        // 归档：从 `visible_channels` 消失 -> 未读汇总也消失（管理员同样不在汇总里）
+        let mut channel = store.channel(&general).unwrap();
+        channel.archived = true;
+        store.update_channel(&channel).unwrap();
+        assert!(store.visible_channels(&ws, &bob.id).iter().all(|c| c.id != general));
+        assert!(!has(&bob.id), "归档频道不能继续冒红点");
+        assert!(!has(&owner), "归档频道不在任何人的可见列表/未读汇总里");
+
+        // 取消归档：恢复
+        channel.archived = false;
+        store.update_channel(&channel).unwrap();
+        assert!(has(&bob.id));
+
+        // 停用账号：`visible_channels` 为空 -> 未读汇总也必须为空
+        let mut disabled = store.member(&bob.id).unwrap();
+        disabled.disabled = true;
+        store.update_member(&disabled).unwrap();
+        assert!(store.visible_channels(&ws, &bob.id).is_empty());
+        assert!(store.unread_summary(&ws, &bob.id).is_empty(), "停用账号不该拿到任何未读汇总");
     }
 }

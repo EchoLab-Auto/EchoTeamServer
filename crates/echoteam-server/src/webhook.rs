@@ -22,39 +22,12 @@
 use std::time::Duration;
 
 use echoteam_domain::id::now_millis;
-use sha2::{Digest, Sha256};
 
+// HMAC-SHA256 只有一份实现：`push::hmac_sha256`（那边有 RFC 4231 向量单测）。
+// 这里原先另抄了一份，两处只要有一处改错，订阅方验签就会静默失败。
+use crate::push::hmac_sha256;
 use crate::state::AppState;
 
-/// HMAC-SHA256（RFC 2104）。与 `echoteam_domain::auth` 里的实现同源，
-/// 但那边是私有的；订阅方验签只需要算法一致，重复 20 行比把 auth 的内部
-/// 实现变成公开 API 更安全。
-fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    const BLOCK: usize = 64;
-    let mut k = [0u8; BLOCK];
-    if key.len() > BLOCK {
-        let d = Sha256::digest(key);
-        k[..32].copy_from_slice(&d);
-    } else {
-        k[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; BLOCK];
-    let mut opad = [0x5cu8; BLOCK];
-    for i in 0..BLOCK {
-        ipad[i] ^= k[i];
-        opad[i] ^= k[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(msg);
-    let inner = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&outer.finalize());
-    out
-}
 
 /// 计算签名头（供 worker 与测试共用）。
 pub fn sign(secret: &str, timestamp_ms: i64, body: &str) -> String {
@@ -132,15 +105,6 @@ async fn deliver_batch(state: &AppState, client: &reqwest::Client) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn hmac_matches_rfc4231_case2() {
-        let out = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
-        assert_eq!(
-            hex::encode(out),
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
-    }
 
     #[test]
     fn signature_covers_timestamp_and_body() {

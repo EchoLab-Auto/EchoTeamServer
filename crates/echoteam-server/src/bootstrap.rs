@@ -89,7 +89,7 @@ pub fn create_workspace_for(
         echoteam_domain::model::ChannelKind::Public,
         vec![],
     )?;
-    store.add_channel_members(&general.id, &[owner.id.clone()])?;
+    store.add_channel_members(&general.id, std::slice::from_ref(&owner.id))?;
 
     if with_demo_agent {
         let token = mint("atk");

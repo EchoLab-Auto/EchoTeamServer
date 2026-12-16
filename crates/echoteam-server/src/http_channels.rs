@@ -12,12 +12,12 @@ use echoteam_domain::model::{Block, Channel, ChannelKind, MemberKind, Message, M
 use echoteam_domain::protocol::{
     ChannelGrantView, MessagesResponse, PostMessageRequest, ServerFrame,
 };
-use echoteam_domain::store::NewMessage;
 use serde::{Deserialize, Serialize};
 
 use crate::dispatch;
 use crate::http::{
-    channel_for_read, non_empty, path_param, require, unread_view, ApiFailure, Authed,
+    channel_for_read, double_option, non_empty, path_param, require, unread_view, ApiFailure,
+    Authed,
 };
 use crate::permissions::{self, Capability};
 use crate::state::AppState;
@@ -101,7 +101,7 @@ async fn create_channel(
     }
     // 成员必须同属一个工作区
     for id in &member_ids {
-        let Some(m) = state.store.member(&id) else {
+        let Some(m) = state.store.member(id) else {
             return Err(ApiFailure::bad_request(format!("成员 {id} 不存在")));
         };
         if m.workspace_id != member.workspace_id {
@@ -209,15 +209,6 @@ struct UpdateChannelRequest {
     /// 否则"取消归属"这个动作在 JSON 上无法表达。
     #[serde(default, deserialize_with = "double_option")]
     team_id: Option<Option<String>>,
-}
-
-/// 区分"字段没出现"与"字段是 null"（见 `team_id` 的注释）。
-fn double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 async fn update_channel(
@@ -646,42 +637,16 @@ async fn post_message(
         }
     }
 
-    let mentions = state.store.resolve_mentions(&member.workspace_id, &blocks);
-    let meta = echoteam_domain::model::MessageMeta {
-        client_msg_id: req.client_msg_id.clone(),
-        mentions,
-        agent_run: None,
-    };
-    // 深度：回复某条 Agent 消息时继承其深度 + 1
-    let depth = match &req.reply_to {
-        Some(parent) => state
-            .store
-            .message(parent)
-            .map(|m| m.depth + 1)
-            .unwrap_or(0),
-        None => 0,
-    };
-    let message = state.store.insert_message(
-        &member.workspace_id,
-        &channel.id,
-        &member.id,
-        blocks.clone(),
-        MessageState::Final,
-        NewMessage {
-            reply_to: req.reply_to.clone(),
-            meta,
-            depth,
-        },
+    // 落库 + 收尾（解析 @ / 深度 / 附件 / 读游标 / 广播 / 唤醒 Agent）都在
+    // `dispatch::commit_message` 里——与 WS 发送路径共用同一份。
+    let message = dispatch::commit_message(
+        &state,
+        &member,
+        &channel,
+        &blocks,
+        req.reply_to.clone(),
+        req.client_msg_id.clone(),
     )?;
-    // 附件绑定
-    let att_ids = dispatch::attachment_ids(&blocks);
-    if !att_ids.is_empty() {
-        state.store.bind_attachments(&message.id, &att_ids);
-    }
-
-    state.store.advance_read(&member.id, &channel.id, message.seq);
-    dispatch::announce_message(&state, &message);
-    dispatch::wake_agents(&state, &channel, &message);
     state.store.audit(
         Some(&member.workspace_id),
         Some(&member.id),

@@ -15,21 +15,51 @@ use std::sync::RwLock;
 
 use echoteam_domain::model::{AgentCapabilities, Id};
 use echoteam_domain::{AgentOutbound, ServerFrame};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
-/// 单条连接的下行队列容量。满了说明客户端读得太慢，直接断开比无限堆积好。
 pub const OUTBOX_CAPACITY: usize = 512;
+// 不另起异步发送任务，突发缓冲与常规队列共享 FIFO 和硬上限。
+const BURST: usize = 64;
+
+#[derive(Debug)]
+struct Outbox<T> {
+    queue: mpsc::Sender<T>,
+    stop: watch::Sender<bool>,
+}
+
+fn outbox<T>() -> (Outbox<T>, watch::Receiver<bool>, mpsc::Receiver<T>) {
+    let (queue, rx) = mpsc::channel(OUTBOX_CAPACITY + BURST);
+    let (stop, signal) = watch::channel(false);
+    (Outbox { queue, stop }, signal, rx)
+}
+
+impl<T> Outbox<T> {
+    fn push(&self, frame: T) -> bool {
+        if *self.stop.borrow() { return false; }
+        match self.queue.try_send(frame) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                if !self.stop.send_replace(true) {
+                    tracing::warn!(frame = std::any::type_name::<T>(), "下行队列超限，关闭慢连接以触发重新同步");
+                }
+                false
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 struct ClientConn {
     member_id: Id,
-    tx: mpsc::Sender<ServerFrame>,
+    tx: Outbox<ServerFrame>,
     subscriptions: HashSet<Id>,
 }
 
 #[derive(Debug)]
 struct AgentConn {
-    tx: mpsc::Sender<AgentOutbound>,
+    generation: u64,
+    tx: Outbox<AgentOutbound>,
 }
 
 /// 一次已派发的 Agent 任务。
@@ -55,6 +85,7 @@ struct HubInner {
 pub struct Hub {
     inner: RwLock<HubInner>,
     next_conn: AtomicU64,
+    lifecycle: [std::sync::Mutex<()>; 64],
 }
 
 impl Default for Hub {
@@ -68,6 +99,7 @@ impl Hub {
         Self {
             inner: RwLock::new(HubInner::default()),
             next_conn: AtomicU64::new(1),
+            lifecycle: std::array::from_fn(|_| std::sync::Mutex::new(())),
         }
     }
 
@@ -76,38 +108,42 @@ impl Hub {
     pub fn register_client(
         &self,
         member_id: &str,
-    ) -> (u64, mpsc::Sender<ServerFrame>, mpsc::Receiver<ServerFrame>) {
-        let (tx, rx) = mpsc::channel(OUTBOX_CAPACITY);
+    ) -> (u64, watch::Receiver<bool>, mpsc::Receiver<ServerFrame>) {
+        let (tx, stop, rx) = outbox();
         let id = self.next_conn.fetch_add(1, Ordering::Relaxed);
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         inner.clients.insert(
             id,
             ClientConn {
                 member_id: member_id.to_string(),
-                tx: tx.clone(),
+                tx,
                 subscriptions: HashSet::new(),
             },
         );
-        (id, tx, rx)
+        (id, stop, rx)
     }
 
     pub fn register_agent(
         &self,
         member_id: &str,
         _capabilities: AgentCapabilities,
-    ) -> (mpsc::Sender<AgentOutbound>, mpsc::Receiver<AgentOutbound>) {
-        let (tx, rx) = mpsc::channel(OUTBOX_CAPACITY);
+    ) -> (u64, watch::Receiver<bool>, mpsc::Receiver<AgentOutbound>) {
+        let (tx, stop, rx) = outbox();
+        let generation = self.next_conn.fetch_add(1, Ordering::Relaxed);
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        inner.agents.insert(
-            member_id.to_string(),
-            AgentConn { tx: tx.clone() },
-        );
-        (tx, rx)
+        inner.agents.insert(member_id.to_string(), AgentConn { tx, generation });
+        (generation, stop, rx)
     }
 
     pub fn unregister_client(&self, conn_id: u64) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         inner.clients.remove(&conn_id);
+    }
+
+    /// 快照去重后再查库，不持有 Hub 锁做数据库操作。
+    pub fn online_client_ids(&self) -> HashSet<Id> {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        inner.clients.values().map(|c| c.member_id.clone()).collect()
     }
 
     /// 某成员当前还有几条客户端连接（多端登录时用于判断是否真的下线）。
@@ -120,14 +156,30 @@ impl Hub {
             .count()
     }
 
-    /// 注销 Agent 连接。
-    ///
-    /// 已知局限：同一 Agent 重连时，旧连接的收尾任务可能晚于新连接注册而执行
-    /// 到这里，把新连接误删。生产实现应给连接带上代次号并比对；M0 用
-    /// "重连即接管"的语义，误删的代价是该 Agent 漏收一条任务，重连即可恢复。
-    pub fn unregister_agent(&self, member_id: &str) {
+    /// 生命周期锁不跨网络等待；同身份的注册、旧任务收尾、令牌轮换互斥。
+    pub fn lifecycle(&self, id: &str) -> std::sync::MutexGuard<'_, ()> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        id.hash(&mut hash);
+        self.lifecycle[hash.finish() as usize % self.lifecycle.len()]
+            .lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn current_agent(&self, id: &str, generation: u64) -> bool {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        inner.agents.get(id).is_some_and(|c| c.generation == generation)
+    }
+
+    pub fn unregister_agent(&self, id: &str, generation: u64) -> bool {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        inner.agents.remove(member_id);
+        if !inner.agents.get(id).is_some_and(|c| c.generation == generation) { return false; }
+        inner.agents.remove(id);
+        true
+    }
+
+    pub fn disconnect_agent(&self, id: &str) {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(conn) = inner.agents.get(id) { conn.tx.stop.send_replace(true); }
     }
 
     pub fn agent_online(&self, member_id: &str) -> bool {
@@ -163,10 +215,7 @@ impl Hub {
         let targets: HashSet<&str> = member_ids.iter().map(String::as_str).collect();
         for conn in inner.clients.values() {
             if targets.contains(conn.member_id.as_str()) {
-                // try_send：客户端读得太慢时**丢帧**而不是阻塞整个广播。
-                // 代价是前端可能漏掉一条 MessageCreated；M0 没有游标补拉，
-                // 刷新页面即可恢复（M1 会用 seq 做增量补拉）。
-                let _ = conn.tx.try_send(frame.clone());
+                conn.tx.push(frame.clone());
             }
         }
     }
@@ -175,13 +224,22 @@ impl Hub {
     pub fn broadcast(&self, frame: &ServerFrame) {
         let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
         for conn in inner.clients.values() {
-            let _ = conn.tx.try_send(frame.clone());
+            conn.tx.push(frame.clone());
         }
     }
 
-    /// 向单个成员投递（错误回报）。
+    /// 向单个成员投递（错误回报 / 未读汇总 / 历史补拉）。
+    ///
+    /// 直接遍历而不绕 `send_to_members`：那条路要先 `to_string()` 造一个
+    /// 单元素 `Vec`，再收成 `HashSet<&str>`。这个函数在"每条消息 × 每个
+    /// 在线成员"与 WS 逐帧回复上都很热，两次分配没必要。
     pub fn send_to_member(&self, member_id: &str, frame: &ServerFrame) {
-        self.send_to_members(&[member_id.to_string()], frame);
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        for conn in inner.clients.values() {
+            if conn.member_id == member_id {
+                conn.tx.push(frame.clone());
+            }
+        }
     }
 
     /// 向**一条连接**投递。
@@ -192,28 +250,28 @@ impl Hub {
     pub fn send_to_conn(&self, conn_id: u64, frame: &ServerFrame) {
         let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
         if let Some(conn) = inner.clients.get(&conn_id) {
-            let _ = conn.tx.try_send(frame.clone());
+            conn.tx.push(frame.clone());
         }
     }
-
-    /// 取某 Agent 的下行发送队列（心跳等点对点帧）。
 
     /// 向 Agent 投递网关帧。
     pub fn send_to_agent(&self, agent_id: &str, frame: &AgentOutbound) -> bool {
         let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
         match inner.agents.get(agent_id) {
-            Some(conn) => conn.tx.try_send(frame.clone()).is_ok(),
+            Some(conn) => conn.tx.push(frame.clone()),
             None => false,
         }
     }
 
-    /// 订阅了某频道的全部在线 Agent（主动式 Agent 收消息用）。
-
     // ───────────── 任务 ─────────────
 
-    pub fn track_task(&self, task: TaskState) {
+    // 投递和登记不可被断开/接管分割。
+    pub fn dispatch_task(&self, task: TaskState, frame: AgentOutbound) -> bool {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let Some(conn) = inner.agents.get(&task.agent_id) else { return false };
+        if !conn.tx.push(frame) { return false; }
         inner.tasks.insert(task.task_id.clone(), task);
+        true
     }
 
     pub fn task(&self, task_id: &str) -> Option<TaskState> {
@@ -251,9 +309,6 @@ impl Hub {
         inner.tasks.remove(task_id)
     }
 
-    /// 在线且具备主动能力的 Agent（订阅关系由调用方按 store 判定——
-    /// Hub 不认识频道成员，避免两份真相）。
-
     pub fn agent_active_tasks(&self, agent_id: &str) -> u32 {
         let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
         inner
@@ -288,4 +343,49 @@ pub struct HubStats {
     pub clients: usize,
     pub agents: usize,
     pub tasks: usize,
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+
+    #[test]
+    fn stale_close_cannot_remove_new_session() {
+        let hub = Hub::new();
+        let (old, signal, _rx) = hub.register_agent("a", Default::default());
+        let (new, _, mut rx) = hub.register_agent("a", Default::default());
+        assert!(signal.has_changed().is_err());
+        assert!(!hub.unregister_agent("a", old));
+        assert!(hub.send_to_agent("a", &AgentOutbound::Ping));
+        assert!(matches!(rx.try_recv(), Ok(AgentOutbound::Ping)));
+        assert!(hub.unregister_agent("a", new));
+    }
+
+    #[test]
+    fn burst_preserves_order_and_overflow_is_local() {
+        let hub = Hub::new();
+        let (slow, stopped, mut rx) = hub.register_client("u");
+        let (_, healthy, mut other) = hub.register_client("u");
+        for _ in 0..OUTBOX_CAPACITY { hub.send_to_conn(slow, &ServerFrame::Pong); }
+        hub.send_to_conn(slow, &ServerFrame::error("last", "marker"));
+        for _ in 0..OUTBOX_CAPACITY { assert!(matches!(rx.try_recv(), Ok(ServerFrame::Pong))); }
+        assert!(matches!(rx.try_recv(), Ok(ServerFrame::Error { .. })));
+        assert!(!*stopped.borrow());
+        for _ in 0..OUTBOX_CAPACITY + BURST { hub.send_to_conn(slow, &ServerFrame::Pong); }
+        hub.broadcast(&ServerFrame::Pong);
+        assert!(*stopped.borrow());
+        assert!(!*healthy.borrow());
+        assert!(matches!(other.try_recv(), Ok(ServerFrame::Pong)));
+    }
+
+    #[test]
+    fn agent_backpressure_rejects_new_work() {
+        let hub = Hub::new();
+        let (_, stop, mut rx) = hub.register_agent("a", Default::default());
+        for _ in 0..OUTBOX_CAPACITY + BURST { assert!(hub.send_to_agent("a", &AgentOutbound::Ping)); }
+        assert!(!hub.send_to_agent("a", &AgentOutbound::Ping));
+        assert!(*stop.borrow());
+        rx.try_recv().unwrap();
+        assert!(!hub.send_to_agent("a", &AgentOutbound::Ping));
+    }
 }

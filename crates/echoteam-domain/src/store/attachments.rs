@@ -171,8 +171,8 @@ mod tests {
         assert_eq!(store.workspace_storage_used(&ws.id), 2048);
         assert_eq!(store.attachment(&record.id).unwrap().filename, "设计稿.png");
 
-        assert_eq!(store.bind_attachments("msg_1", &[record.id.clone()]), 1);
-        assert_eq!(store.bind_attachments("msg_2", &[record.id.clone()]), 0, "已绑定不应被抢");
+        assert_eq!(store.bind_attachments("msg_1", std::slice::from_ref(&record.id)), 1);
+        assert_eq!(store.bind_attachments("msg_2", std::slice::from_ref(&record.id)), 0, "已绑定不应被抢");
         assert_eq!(store.attachments_of_message("msg_1").len(), 1);
 
         store.delete_attachment(&record.id).unwrap();

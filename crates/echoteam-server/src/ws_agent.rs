@@ -21,7 +21,6 @@ use std::time::Duration;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
-use echoteam_domain::id::now_millis;
 use echoteam_domain::model::{Block, MessageMeta, MessageState, Presence};
 use echoteam_domain::protocol::{AgentInbound, AgentOutbound};
 use echoteam_domain::store::{ApprovalRecord, ApprovalStatus};
@@ -104,28 +103,37 @@ async fn run(socket: WebSocket, state: AppState, params: HashMap<String, String>
     };
     let agent_id = agent.id.clone();
 
-    // ── 2. 更新档案 + 上线 ──
-    if capabilities.is_some() || tools.is_some() {
-        let mut updated = agent.clone();
-        if let Some(profile) = updated.agent.as_mut() {
-            if let Some(caps) = capabilities {
-                profile.capabilities = caps;
-            }
-            if let Some(tools) = tools {
-                profile.tools = tools;
-            }
+    let (generation, mut stop, mut rx) = {
+        let _guard = state.hub.lifecycle(&agent_id);
+        // 令牌可能在首次查询和取得生命周期锁之间轮换。
+        if state.store.member_by_agent_token(&hash).is_none() { return; }
+        if state.hub.agent_online(&agent_id) {
+            state.hub.disconnect_agent(&agent_id);
+            finish_session(&state, &agent_id, &agent.workspace_id);
         }
-        let _ = state.store.update_member(&updated);
-    }
-    state.store.touch_agent_seen(&agent_id);
+        if capabilities.is_some() || tools.is_some() {
+            let mut updated = agent.clone();
+            if let Some(profile) = updated.agent.as_mut() {
+                if let Some(caps) = capabilities {
+                    profile.capabilities = caps;
+                }
+                if let Some(tools) = tools {
+                    profile.tools = tools;
+                }
+            }
+            let _ = state.store.update_member(&updated);
+        }
+        state.store.touch_agent_seen(&agent_id);
 
-    let caps = state
-        .store
-        .member(&agent_id)
-        .and_then(|m| m.agent.map(|p| p.capabilities))
-        .unwrap_or_default();
-    let (_tx, mut rx) = state.hub.register_agent(&agent_id, caps);
-    dispatch::mark_presence(&state, &agent_id, Presence::Online);
+        let caps = state
+            .store
+            .member(&agent_id)
+            .and_then(|m| m.agent.map(|p| p.capabilities))
+            .unwrap_or_default();
+        let connection = state.hub.register_agent(&agent_id, caps);
+        dispatch::mark_presence(&state, &agent_id, Presence::Online);
+        connection
+    };
 
     if let Some(me) = state.store.member(&agent_id) {
         let channels = state.store.visible_channels(&me.workspace_id, &agent_id);
@@ -140,7 +148,7 @@ async fn run(socket: WebSocket, state: AppState, params: HashMap<String, String>
         .await
         .is_err()
         {
-            state.hub.unregister_agent(&agent_id);
+            close_generation(&state, &agent_id, &agent.workspace_id, generation);
             return;
         }
     }
@@ -149,6 +157,7 @@ async fn run(socket: WebSocket, state: AppState, params: HashMap<String, String>
     // ── 3. 主循环 ──
     loop {
         tokio::select! {
+            _ = stop.changed() => break,
             outgoing = rx.recv() => {
                 match outgoing {
                     Some(frame) => {
@@ -162,12 +171,17 @@ async fn run(socket: WebSocket, state: AppState, params: HashMap<String, String>
             incoming = stream.next() => {
                 match incoming {
                     Some(Ok(WsMessage::Text(text))) => {
-                        if let Err(e) = handle_agent_frame(&state, &agent_id, text.as_str()).await {
-                            let _ = send(&mut sink, &e).await;
+                        let result = {
+                            let _guard = state.hub.lifecycle(&agent_id);
+                            if !state.hub.current_agent(&agent_id, generation) || *stop.borrow() { break; }
+                            handle_agent_frame(&state, &agent_id, text.as_str())
+                        };
+                        if let Err(e) = result {
+                            if send(&mut sink, &e).await.is_err() { break; }
                         }
                     }
                     Some(Ok(WsMessage::Ping(payload))) => {
-                        let _ = sink.send(WsMessage::Pong(payload)).await;
+                        if !matches!(tokio::time::timeout(REGISTER_TIMEOUT, sink.send(WsMessage::Pong(payload))).await, Ok(Ok(()))) { break; }
                     }
                     Some(Ok(WsMessage::Close(_))) | None => break,
                     Some(Ok(_)) => {}
@@ -180,9 +194,19 @@ async fn run(socket: WebSocket, state: AppState, params: HashMap<String, String>
         }
     }
 
-    state.hub.unregister_agent(&agent_id);
-    // 在途任务收尾：不能让前端永远看到"生成中"
-    let orphans = state.hub.take_tasks_of_agent(&agent_id);
+    close_generation(&state, &agent_id, &agent.workspace_id, generation);
+}
+
+fn close_generation(state: &AppState, agent_id: &str, workspace_id: &str, generation: u64) {
+    let _guard = state.hub.lifecycle(agent_id);
+    if !state.hub.unregister_agent(agent_id, generation) { return; }
+    finish_session(state, agent_id, workspace_id);
+    dispatch::mark_presence(state, agent_id, Presence::Offline);
+    tracing::info!(agent = %agent_id, generation, "Agent 连接关闭");
+}
+
+fn finish_session(state: &AppState, agent_id: &str, workspace_id: &str) {
+    let orphans = state.hub.take_tasks_of_agent(agent_id);
     for task in orphans {
         if let Some(message_id) = task.message_id {
             finish_failed(
@@ -194,7 +218,7 @@ async fn run(socket: WebSocket, state: AppState, params: HashMap<String, String>
         }
     }
     // 该 Agent 的待审批请求全部作废（没人等待了）
-    for record in state.store.approvals_of(&agent.workspace_id, Some(ApprovalStatus::Pending)) {
+    for record in state.store.approvals_of(workspace_id, Some(ApprovalStatus::Pending)) {
         if record.agent_id == agent_id {
             let _ = state.store.decide_approval(
                 &record.id,
@@ -204,8 +228,9 @@ async fn run(socket: WebSocket, state: AppState, params: HashMap<String, String>
             );
         }
     }
-    dispatch::mark_presence(&state, &agent_id, Presence::Offline);
-    tracing::info!(agent = %agent_id, "Agent 连接关闭");
+    state.hub.broadcast(&echoteam_domain::ServerFrame::AgentActivity {
+        member_id: agent_id.to_string(), active_tasks: 0,
+    });
 }
 
 type Sink = futures_util::stream::SplitSink<WebSocket, WsMessage>;
@@ -214,7 +239,8 @@ async fn send(sink: &mut Sink, frame: &AgentOutbound) -> Result<(), ()> {
     let Ok(json) = serde_json::to_string(frame) else {
         return Ok(());
     };
-    sink.send(WsMessage::Text(json.into())).await.map_err(|_| ())
+    tokio::time::timeout(REGISTER_TIMEOUT, sink.send(WsMessage::Text(json.into())))
+        .await.map_err(|_| ())?.map_err(|_| ())
 }
 
 fn err(code: &str, message: impl Into<String>) -> AgentOutbound {
@@ -222,7 +248,7 @@ fn err(code: &str, message: impl Into<String>) -> AgentOutbound {
 }
 
 /// 处理一帧 Agent 上行消息。
-async fn handle_agent_frame(
+fn handle_agent_frame(
     state: &AppState,
     agent_id: &str,
     raw: &str,
@@ -337,7 +363,7 @@ async fn handle_agent_frame(
                     "Agent 不能向加密频道发言（没有频道密钥）",
                 ));
             }
-            crate::permissions::allow_post_channel(&state, &member, &channel)
+            crate::permissions::allow_post_channel(state, &member, &channel)
                 .map_err(|d| err(d.code, d.message))?;
             let mentions = state.store.resolve_mentions(&channel.workspace_id, &blocks);
             let depth = match &reply_to {
@@ -625,12 +651,6 @@ fn message_payload(message: &echoteam_domain::model::Message) -> serde_json::Val
         "created_at": message.created_at,
         "mentions": message.meta.mentions,
     })
-}
-
-/// 供 `rtc` 与测试使用的便利：当前时间（避免各处重复 import）。
-#[allow(dead_code)]
-fn _now() -> i64 {
-    now_millis()
 }
 
 #[cfg(test)]
