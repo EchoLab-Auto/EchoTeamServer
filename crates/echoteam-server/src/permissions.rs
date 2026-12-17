@@ -20,7 +20,8 @@
 //! | 管理频道（改名/归档/删） | ✓ | ✓ | | |
 //! | 管理 Webhook / 查看审计 | ✓ | ✓ | | |
 //! | 创建/管理 Agent | ✓ | ✓ | | |
-//! | 建频道 / 建单聊 | ✓ | ✓ | ✓ | |
+//! | 建频道（公开/私有） | ✓ | ✓ | ✓ | |
+//! | 发起单聊（同工作区双人） | ✓ | ✓ | ✓ | |
 //! | 发消息 / 上传附件 | ✓ | ✓ | ✓ | ✓¹ |
 //!
 //! ¹ 访客只能在**被邀请的频道**里发言；公开频道对访客只读。
@@ -41,6 +42,8 @@ pub enum Capability {
     ManageAgents,
     ViewAudit,
     CreateChannel,
+    /// 发起同工作区双人单聊（与建频道同档：普通成员可以，访客不行）。
+    CreateDm,
     UploadAttachment,
 }
 
@@ -77,6 +80,7 @@ pub fn allow(member: &Member, capability: Capability) -> Allowed {
         Capability::ManageAgents => role.is_manager(),
         Capability::ViewAudit => role.is_manager(),
         Capability::CreateChannel => matches!(role, Role::Owner | Role::Admin | Role::Member),
+        Capability::CreateDm => matches!(role, Role::Owner | Role::Admin | Role::Member),
         Capability::UploadAttachment => role != Role::Guest,
     };
     if ok {
@@ -130,6 +134,32 @@ pub fn allow_join_encrypted(member: &Member) -> Allowed {
             "agent_not_allowed",
             "Agent 不能加入加密频道：服务端没有频道密钥，Agent 无法解读内容",
         ));
+    }
+    if member.role == Role::Guest {
+        return Err(Denied::new(
+            "guest_not_allowed",
+            "访客不能加入加密频道",
+        ));
+    }
+    Ok(())
+}
+
+/// 能否与目标成员发起单聊（纯身份规则，查库由调用方负责）。
+///
+/// 单聊恰好两人：目标不能是发起人自己、必须同属一个工作区、不能被停用。
+/// 运行环境里"目标是否存在"需要 store，因此那一步仍由 HTTP 层先查再调用这里。
+pub fn allow_dm_with(requester: &Member, target: &Member) -> Allowed {
+    if target.id == requester.id {
+        return Err(Denied::new("self_dm", "不能和自己发起单聊"));
+    }
+    if target.workspace_id != requester.workspace_id {
+        return Err(Denied::new(
+            "wrong_workspace",
+            "不能和其他工作区的成员发起单聊",
+        ));
+    }
+    if target.disabled {
+        return Err(Denied::new("target_disabled", "对方账号已停用"));
     }
     Ok(())
 }
@@ -194,6 +224,10 @@ mod tests {
         assert!(allow(&plain, Capability::ManageMembers).is_err());
         assert!(allow(&plain, Capability::CreateChannel).is_ok());
         assert!(allow(&guest, Capability::CreateChannel).is_err());
+        assert!(allow(&plain, Capability::CreateDm).is_ok());
+        assert!(allow(&admin, Capability::CreateDm).is_ok());
+        assert!(allow(&owner, Capability::CreateDm).is_ok());
+        assert!(allow(&guest, Capability::CreateDm).is_err());
         assert!(allow(&guest, Capability::UploadAttachment).is_err());
         assert!(allow(&plain, Capability::ViewAudit).is_err());
         assert!(allow(&admin, Capability::ViewAudit).is_ok());
@@ -218,6 +252,44 @@ mod tests {
         );
         let human = member(Role::Member, MemberKind::Human);
         assert!(allow_join_encrypted(&human).is_ok());
+        let guest = member(Role::Guest, MemberKind::Human);
+        assert_eq!(
+            allow_join_encrypted(&guest).unwrap_err().code,
+            "guest_not_allowed",
+            "文档承诺访客不能加入加密频道，判定必须与之一致"
+        );
+    }
+
+    #[test]
+    fn dm_target_must_be_same_workspace_not_self_and_active() {
+        let me = member(Role::Member, MemberKind::Human);
+        let mut target = Member::new_human("other", "对方").in_workspace("ws_1");
+        assert!(allow_dm_with(&me, &target).is_ok());
+
+        let mut other_ws = target.clone();
+        other_ws.workspace_id = "ws_2".to_string();
+        assert_eq!(
+            allow_dm_with(&me, &other_ws).unwrap_err().code,
+            "wrong_workspace"
+        );
+
+        let mut disabled = target.clone();
+        disabled.disabled = true;
+        assert_eq!(
+            allow_dm_with(&me, &disabled).unwrap_err().code,
+            "target_disabled"
+        );
+
+        target.id = me.id.clone();
+        assert_eq!(allow_dm_with(&me, &target).unwrap_err().code, "self_dm");
+
+        // 停用的发起人连能力检查都过不了
+        let mut disabled_me = me;
+        disabled_me.disabled = true;
+        assert_eq!(
+            allow(&disabled_me, Capability::CreateDm).unwrap_err().code,
+            "account_disabled"
+        );
     }
 
     #[test]

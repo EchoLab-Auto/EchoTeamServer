@@ -89,6 +89,14 @@ impl Store {
         subject_id: &str,
         permission: ChannelPermission,
     ) -> Result<(), StoreError> {
+        // 单聊只对两位参与者开放：任何一条授权（成员/团队/用户组）都会让
+        // 第三人"旁观"私聊内容。HTTP 层会拒绝，这里是存储层的兜底——
+        // 包括未来新增的调用方与脚本。
+        if self.channel_is_dm(channel_id) {
+            return Err(StoreError::Rejected(
+                "单聊不支持授权：成员固定为两位".into(),
+            ));
+        }
         self.conn()
             .execute(
                 "INSERT OR IGNORE INTO channel_grants \
@@ -215,6 +223,12 @@ impl Store {
         }
         if channel.member_ids.iter().any(|id| id == &member.id) {
             return Ok(());
+        }
+        // 单聊的可见性只由两位成员决定。即便库里残留了历史授权（或有人绕过
+        // `add_channel_grant` 直接写了行），也绝不能让第三人读/发/收到推送——
+        // 否则"私聊"就成了可以旁观的内容。
+        if channel.kind == ChannelKind::Dm {
+            return Err(Denial::new("not_member", "单聊只对两位参与者可见"));
         }
         let granted = match grants {
             Some(table) => table.contains_key(&channel.id),
@@ -660,4 +674,96 @@ mod tests {
             .expect("授");
         assert!(store.can_read(&agent, &store.channel(&channel.id).unwrap()));
     }
+    #[test]
+    fn 单聊不能被授权旁观_即使库里有残留授权也不放行() {
+        let (store, ws, admin, bob, guest, _secret) = setup();
+        let (dm, _) = store
+            .find_or_create_dm(&ws.id, &admin.id, &bob.id, "dm::Bob")
+            .expect("建单聊");
+        assert_eq!(dm.kind, ChannelKind::Dm);
+
+        // 正常入口直接拒绝
+        let err = store
+            .add_channel_grant(
+                &dm.id,
+                GrantSubject::Member,
+                &guest.id,
+                ChannelPermission::Read,
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Rejected(_)), "单聊不能授予旁观");
+        assert!(store.channel_grants(&dm.id).is_empty());
+
+        // 绕过入口直接写一条历史/脏授权：判定仍然不能放行（读、发、列表都不行）
+        store
+            .conn()
+            .execute(
+                "INSERT INTO channel_grants \
+                 (channel_id, subject_kind, subject_id, permission, granted_at) \
+                 VALUES (?1, 'member', ?2, 'manage', 0)",
+                rusqlite::params![dm.id, guest.id],
+            )
+            .expect("直接插脏授权");
+        let dm_now = store.channel(&dm.id).unwrap();
+        assert!(
+            !store.can_read(&guest, &dm_now),
+            "残留授权也不能让第三人读到单聊"
+        );
+        assert!(!store.can_post(&guest, &dm_now));
+        assert!(
+            !store
+                .visible_channels(&ws.id, &guest.id)
+                .iter()
+                .any(|c| c.id == dm.id),
+            "单聊不应出现在第三人（哪怕有残留授权）的频道列表里"
+        );
+        // 两位真实参与者不受影响
+        assert!(store.can_read(&admin, &dm_now));
+        assert!(store.can_read(&bob, &dm_now));
+        assert!(store.can_post(&bob, &dm_now));
+    }
+
+    #[test]
+    fn 单聊不能加第三人() {
+        let (store, ws, admin, bob, guest, _secret) = setup();
+        let (dm, _) = store
+            .find_or_create_dm(&ws.id, &admin.id, &bob.id, "dm::Bob")
+            .expect("建单聊");
+        let err = store
+            .add_channel_members(&dm.id, std::slice::from_ref(&guest.id))
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Rejected(_)));
+        let fresh = store.channel(&dm.id).unwrap();
+        assert_eq!(fresh.member_ids.len(), 2);
+        assert!(!fresh.member_ids.contains(&guest.id));
+        assert!(!store.can_read(&guest, &fresh));
+    }
+
+    #[test]
+    fn 多人私有频道仍按授权规则工作() {
+        let (store, ws, admin, bob, guest, _secret) = setup();
+        let private = store
+            .create_channel(
+                &ws.id,
+                "多人私有",
+                ChannelKind::Private,
+                vec![admin.id.clone(), bob.id.clone()],
+            )
+            .expect("建多人私有频道");
+        assert_eq!(private.kind, ChannelKind::Private);
+        assert!(store.can_read(&admin, &private));
+        assert!(store.can_read(&bob, &private));
+        assert!(!store.can_read(&guest, &private));
+        // 私有频道仍可授权旁听（只有单聊不行）
+        store
+            .add_channel_grant(
+                &private.id,
+                GrantSubject::Member,
+                &guest.id,
+                ChannelPermission::Read,
+            )
+            .expect("私有频道授权应成功");
+        assert!(store.can_read(&guest, &store.channel(&private.id).unwrap()));
+    }
+
 }

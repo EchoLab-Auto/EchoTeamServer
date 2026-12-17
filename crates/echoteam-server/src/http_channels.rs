@@ -8,7 +8,7 @@
 use axum::extract::{Path, Query, State};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
-use echoteam_domain::model::{Block, Channel, ChannelKind, MemberKind, Message, MessageState};
+use echoteam_domain::model::{Block, Channel, ChannelKind, Message, MessageState};
 use echoteam_domain::protocol::{
     ChannelGrantView, MessagesResponse, PostMessageRequest, ServerFrame,
 };
@@ -69,6 +69,8 @@ async fn list_channels(
 
 #[derive(Deserialize)]
 struct CreateChannelRequest {
+    /// 单聊的名称由服务端按对方显示名生成；允许客户端不传，其他频道必填。
+    #[serde(default)]
     name: String,
     #[serde(default)]
     topic: String,
@@ -85,21 +87,44 @@ fn default_kind() -> ChannelKind {
     ChannelKind::Public
 }
 
+// 不能依靠客户端过滤全局广播：私聊双方身份和私有群名单也属于会话数据。
+fn notify_channel(state: &AppState, channel: &Channel) {
+    let targets: Vec<_> = state.hub.online_client_ids().into_iter().filter(|id| {
+        state.store.member(id).is_some_and(|m| m.workspace_id == channel.workspace_id
+            && !m.disabled && (channel.kind == ChannelKind::Public || channel.member_ids.contains(id)))
+    }).collect();
+    state.hub.send_to_members(&targets, &ServerFrame::ChannelChanged { channel: channel.clone() });
+}
+
 async fn create_channel(
     State(state): State<AppState>,
     Authed { member }: Authed,
     Json(req): Json<CreateChannelRequest>,
 ) -> Result<Json<Channel>, ApiFailure> {
-    // 单聊不需要"建频道"权限（人人可私聊），其余需要 CreateChannel
-    if req.kind != ChannelKind::Dm {
-        require(&state, &member, Capability::CreateChannel)?;
-    }
+    // 普通成员可以建频道（公开/私有，含多人私有）与发起单聊；访客两者都不行。
+    // 单聊单独一个能力位，避免以后给"建频道"加限制时误伤私聊（或反过来）。
+    let capability = match req.kind {
+        ChannelKind::Dm => Capability::CreateDm,
+        _ => Capability::CreateChannel,
+    };
+    require(&state, &member, capability)?;
 
     let mut member_ids = req.member_ids.clone();
+    // 单聊的形状校验放在"补入发起人"之前：重复目标/只填自己不能被补成两人。
+    if req.kind == ChannelKind::Dm {
+        let mut seen = std::collections::HashSet::new();
+        if member_ids.iter().any(|id| !seen.insert(id.as_str())) {
+            return Err(ApiFailure::bad_request("单聊成员不能重复"));
+        }
+    }
     if !member_ids.contains(&member.id) {
         member_ids.push(member.id.clone());
     }
-    // 成员必须同属一个工作区
+    if req.kind == ChannelKind::Dm && member_ids.len() != 2 {
+        return Err(ApiFailure::bad_request("单聊必须恰好两位成员"));
+    }
+
+    // 成员必须同属一个工作区；单聊目标还要过纯身份规则（非自己/未停用）。
     for id in &member_ids {
         let Some(m) = state.store.member(id) else {
             return Err(ApiFailure::bad_request(format!("成员 {id} 不存在")));
@@ -107,32 +132,36 @@ async fn create_channel(
         if m.workspace_id != member.workspace_id {
             return Err(ApiFailure::bad_request("不能邀请其他工作区的成员"));
         }
+        if req.kind == ChannelKind::Dm && id != &member.id {
+            permissions::allow_dm_with(&member, &m)
+                .map_err(|denied| ApiFailure::bad_request(denied.message))?;
+        }
     }
 
-    // 单聊去重
-    if req.kind == ChannelKind::Dm {
-        if member_ids.len() != 2 {
-            return Err(ApiFailure::bad_request("单聊必须恰好两位成员"));
-        }
-        let other = member_ids
+    // 单聊的"另一位"：上面的形状校验保证存在且不是自己。
+    let dm_other = if req.kind == ChannelKind::Dm {
+        member_ids
             .iter()
             .find(|id| **id != member.id)
             .cloned()
-            .unwrap_or_default();
-        if let Some(existing) = state.store.find_dm(&member.workspace_id, &member.id, &other) {
+            .ok_or_else(|| ApiFailure::bad_request("单聊必须恰好两位成员"))?
+    } else {
+        String::new()
+    };
+
+    // 单聊去重（快路径）：已有就原样返回，不重复校验加密/更新/广播/审计。
+    if req.kind == ChannelKind::Dm {
+        if let Some(existing) = state.store.find_dm(&member.workspace_id, &member.id, &dm_other) {
             return Ok(Json(existing));
         }
     }
 
     if req.encrypted {
-        // Agent 不能进加密频道：它拿不到频道密钥
+        // Agent/访客不能进加密频道（判定统一在 permissions::allow_join_encrypted）
         for id in &member_ids {
             if let Some(m) = state.store.member(id) {
-                if m.kind == MemberKind::Agent {
-                    return Err(ApiFailure::bad_request(
-                        "Agent 不能加入加密频道（服务端没有频道密钥，Agent 无法解读内容）",
-                    ));
-                }
+                permissions::allow_join_encrypted(&m)
+                    .map_err(|denied| ApiFailure::bad_request(denied.message))?;
             }
         }
         if req.kind == ChannelKind::Public {
@@ -143,35 +172,46 @@ async fn create_channel(
     }
 
     let display_name = if req.kind == ChannelKind::Dm {
-        let other = member_ids
-            .iter()
-            .find(|id| **id != member.id)
-            .cloned()
-            .unwrap_or_default();
         let name = state
             .store
-            .member(&other)
+            .member(&dm_other)
             .map(|m| m.display_name)
             .unwrap_or_else(|| "单聊".to_string());
-        format!("dm::{name}::{}", short_id(&other))
+        format!("dm::{name}::{}", short_id(&dm_other))
     } else {
         non_empty(&req.name, "频道名")?
     };
 
-    let mut channel = state
-        .store
-        .create_channel(&member.workspace_id, &display_name, req.kind, member_ids)?;
+    let (mut channel, created) = if req.kind == ChannelKind::Dm {
+        // 双向/并发由 store 的原子查或建兜底：只有真正新建的一方才广播+审计。
+        state.store.find_or_create_dm(
+            &member.workspace_id,
+            &member.id,
+            &dm_other,
+            &display_name,
+        )?
+    } else {
+        (
+            state.store.create_channel(
+                &member.workspace_id,
+                &display_name,
+                req.kind,
+                member_ids,
+            )?,
+            true,
+        )
+    };
+    if !created {
+        // 并发另一侧刚建好同一条单聊：直接复用，不重复更新/广播/审计。
+        return Ok(Json(channel));
+    }
     channel.topic = req.topic.trim().to_string();
     channel.encrypted = req.encrypted;
     state.store.update_channel(&channel)?;
     // 单聊的显示名对每个人不同（对方的名字），但存储只有一个名字；
     // 前端按 kind=dm + member_ids 自己渲染标题，name 只作为兜底。
 
-    state
-        .hub
-        .broadcast(&ServerFrame::ChannelChanged {
-            channel: channel.clone(),
-        });
+    notify_channel(&state, &channel);
     state.store.audit(
         Some(&member.workspace_id),
         Some(&member.id),
@@ -264,11 +304,7 @@ async fn update_channel(
         }
     }
     state.store.update_channel(&channel)?;
-    state
-        .hub
-        .broadcast(&ServerFrame::ChannelChanged {
-            channel: channel.clone(),
-        });
+    notify_channel(&state, &channel);
     state.store.audit(
         Some(&member.workspace_id),
         Some(&member.id),
@@ -369,6 +405,12 @@ async fn add_grant(
 ) -> Result<Json<Vec<ChannelGrantView>>, ApiFailure> {
     use echoteam_domain::model::GrantSubject;
     let channel = channel_for_read(&state, &member, &path_param(Path(id), "频道 id")?)?;
+    // 单聊不能授予旁观：任何授权都会让第三人读到两人对话。
+    if channel.kind == ChannelKind::Dm {
+        return Err(ApiFailure::bad_request(
+            "单聊不支持授权：成员固定为两位",
+        ));
+    }
     crate::permissions::allow_manage_channel(&state, &member, &channel)
         .map_err(|denied| ApiFailure::forbidden(denied.message))?;
 
@@ -464,6 +506,9 @@ async fn sync_team(
             "公开频道对全员可见，无需按团队同步成员",
         ));
     }
+    if channel.kind == ChannelKind::Dm {
+        return Err(ApiFailure::bad_request("单聊不能按团队同步成员"));
+    }
     let Some(team_id) = channel.team_id.clone() else {
         return Err(ApiFailure::bad_request(
             "这个频道还没有归属团队，先在频道设置里选一个",
@@ -488,11 +533,7 @@ async fn sync_team(
         .channel(&channel.id)
         .ok_or_else(|| ApiFailure::not_found("频道不存在"))?;
     // 广播频道变更，让成员列表在别人那儿也刷新
-    state
-        .hub
-        .broadcast(&echoteam_domain::ServerFrame::ChannelChanged {
-            channel: fresh,
-        });
+    notify_channel(&state, &fresh);
 
     Ok(Json(serde_json::json!({
         "added": added.len(),
@@ -509,9 +550,12 @@ async fn add_channel_members(
 ) -> Result<Json<Channel>, ApiFailure> {
     let id = path_param(Path(id), "频道 id")?;
     let channel = channel_for_read(&state, &member, &id)?;
-    // 公开频道人人已在其中；只有私有/DM 需要"拉人"权限
+    // 公开频道人人已在其中；只有私有频道可以"拉人"（单聊固定两人，不能加人）
     if channel.kind == ChannelKind::Public {
         return Err(ApiFailure::bad_request("公开频道对全员可见，无需单独添加成员"));
+    }
+    if channel.kind == ChannelKind::Dm {
+        return Err(ApiFailure::bad_request("单聊不能添加成员"));
     }
     if !member.role.is_manager() && !channel.member_ids.contains(&member.id) {
         return Err(ApiFailure::forbidden("只有频道成员可以邀请他人"));
@@ -534,9 +578,7 @@ async fn add_channel_members(
         .store
         .channel(&channel.id)
         .ok_or_else(|| ApiFailure::not_found("频道不存在"))?;
-    state.hub.broadcast(&ServerFrame::ChannelChanged {
-        channel: fresh.clone(),
-    });
+    notify_channel(&state, &fresh);
     Ok(Json(fresh))
 }
 
@@ -547,6 +589,9 @@ async fn remove_channel_member(
 ) -> Result<Json<Channel>, ApiFailure> {
     let id = path_param(Path(id), "频道 id")?;
     let channel = channel_for_read(&state, &member, &id)?;
+    if channel.kind == ChannelKind::Dm {
+        return Err(ApiFailure::bad_request("单聊成员固定为两位，不能移除"));
+    }
     let is_self = target == member.id;
     if !is_self && !member.role.is_manager() {
         return Err(ApiFailure::forbidden("只有管理员可以移除他人"));
@@ -560,9 +605,16 @@ async fn remove_channel_member(
         .store
         .channel(&channel.id)
         .ok_or_else(|| ApiFailure::not_found("频道不存在"))?;
-    state.hub.broadcast(&ServerFrame::ChannelChanged {
-        channel: fresh.clone(),
-    });
+    notify_channel(&state, &fresh);
+    // 仅对刚被移除的成员发失效通知，不发送移除后的成员名单。
+    if channel.member_ids.contains(&target) && fresh.kind == ChannelKind::Private {
+        let mut gone = fresh.clone();
+        gone.archived = true;
+        gone.member_ids.clear();
+        gone.topic.clear();
+        gone.name.clear();
+        state.hub.send_to_member(&target, &ServerFrame::ChannelChanged { channel: gone });
+    }
     Ok(Json(fresh))
 }
 
@@ -834,7 +886,14 @@ async fn search(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
     use echoteam_domain::model::{ChannelKind, Member, Role};
+    use echoteam_domain::{Store, TokenAuthority};
+    use tower::ServiceExt;
+
+    use crate::config::Config;
+    use crate::hub::Hub;
 
     #[test]
     fn encryption_validation_rejects_plaintext_in_encrypted_channel() {
@@ -862,4 +921,407 @@ mod tests {
         assert_ne!(a.id, b.id, "跨工作区必须是独立身份，否则权限会串");
         assert_eq!(a.role, Role::Member);
     }
+    // ───────────────── 单聊创建与权限（HTTP 端到端）─────────────────
+
+    struct DmHarness {
+        state: AppState,
+        ws_id: String,
+        owner: Member,
+        bob: Member,
+        carol: Member,
+        dave: Member,
+        guest: Member,
+        disabled: Member,
+        outsider: Member,
+        _dir: tempfile::TempDir,
+    }
+
+    fn dm_harness() -> DmHarness {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = Config {
+            data_dir: dir.path().to_path_buf(),
+            token_secret: "test-secret".to_string(),
+            ..Default::default()
+        };
+        let store = Store::in_memory();
+        let (ws, owner, _general) = store
+            .bootstrap_workspace("测试组织", "admin", "pw")
+            .expect("种子工作区");
+
+        let bob = Member::new_human("bob", "Bob").in_workspace(&ws.id);
+        let carol = Member::new_human("carol", "Carol").in_workspace(&ws.id);
+        let dave = Member::new_human("dave", "Dave").in_workspace(&ws.id);
+        let guest = Member::new_human("guest", "Guest")
+            .with_role(Role::Guest)
+            .in_workspace(&ws.id);
+        let mut disabled = Member::new_human("disabled", "Disabled").in_workspace(&ws.id);
+        disabled.disabled = true;
+        for m in [&bob, &carol, &dave, &guest, &disabled] {
+            store.add_member(m).expect("插成员");
+        }
+
+        // 另一个工作区的成员：单聊目标/频道成员都必须是同工作区
+        let other_owner = Member::new_human("other", "Other").with_role(Role::Owner);
+        let other_ws = store.create_workspace("其他组织", &other_owner.id).expect("建另一组织");
+        let outsider = Member::new_human("outsider", "Outsider").in_workspace(&other_ws.id);
+        store.add_member(&outsider).expect("插外组织成员");
+
+        let auth = TokenAuthority::new(config.token_secret.clone(), config.token_ttl_secs);
+        let state = AppState::new(store, Hub::new(), auth, config, None);
+        DmHarness {
+            state,
+            ws_id: ws.id,
+            owner,
+            bob,
+            carol,
+            dave,
+            guest,
+            disabled,
+            outsider,
+            _dir: dir,
+        }
+    }
+
+    fn token_of(h: &DmHarness, member: &Member) -> String {
+        h.state.auth.issue(&member.id).0
+    }
+
+    async fn call_json(
+        h: &DmHarness,
+        method: &str,
+        uri: &str,
+        token: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"));
+        let body = match body {
+            Some(v) => {
+                builder = builder.header("content-type", "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        let request = builder.body(body).expect("构造请求");
+        let response = router()
+            .with_state(h.state.clone())
+            .oneshot(request)
+            .await
+            .expect("路由不该 panic");
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("读响应");
+        let value = if bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+                serde_json::json!({ "raw": String::from_utf8_lossy(&bytes) })
+            })
+        };
+        (status, value)
+    }
+
+    fn dm_count(h: &DmHarness) -> usize {
+        h.state
+            .store
+            .all_channels(&h.ws_id)
+            .into_iter()
+            .filter(|c| c.kind == ChannelKind::Dm)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn 普通成员可发起同工作区双人单聊_双向复用() {
+        let h = dm_harness();
+        let bob_token = token_of(&h, &h.bob);
+        let carol_token = token_of(&h, &h.carol);
+
+        let (_, _, mut peer) = h.state.hub.register_client(&h.carol.id);
+        let (_, _, bystander) = h.state.hub.register_client(&h.dave.id);
+        let (_, _, foreign) = h.state.hub.register_client(&h.outsider.id);
+        // 普通成员（Role::Member）发起：不需要管理员，也不要求客户端传 name
+        let (status, body) = call_json(
+            &h,
+            "POST",
+            "/api/channels",
+            &bob_token,
+            Some(serde_json::json!({
+                "kind": "dm",
+                "member_ids": [h.carol.id],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "普通成员发起单聊应成功: {body}");
+        let dm: Channel = serde_json::from_value(body).expect("解析 Channel");
+        assert_eq!(dm.kind, ChannelKind::Dm);
+        assert_eq!(dm.member_ids.len(), 2);
+        assert!(dm.member_ids.contains(&h.bob.id));
+        assert!(dm.member_ids.contains(&h.carol.id));
+
+        assert!(matches!(peer.try_recv(), Ok(ServerFrame::ChannelChanged { channel }) if channel.id == dm.id));
+        assert!(bystander.is_empty() && foreign.is_empty());
+        // 反方向 B→A 发起：必须复用同一条，不能出现第二条单聊
+        let (status, body) = call_json(
+            &h,
+            "POST",
+            "/api/channels",
+            &carol_token,
+            Some(serde_json::json!({
+                "kind": "dm",
+                "member_ids": [h.bob.id, h.carol.id],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "反向发起应成功: {body}");
+        let again: Channel = serde_json::from_value(body).expect("解析 Channel");
+        assert_eq!(again.id, dm.id, "A→B 与 B→A 必须同一条单聊");
+        assert_eq!(dm_count(&h), 1);
+
+        // 两位参与者都能读可见列表并发言
+        for m in [&h.bob, &h.carol] {
+            let (_, list) = call_json(&h, "GET", "/api/channels", &token_of(&h, m), None).await;
+            let arr = list.as_array().expect("频道列表");
+            assert!(
+                arr.iter().any(|c| c["id"] == dm.id),
+                "单聊应出现在参与者的频道列表里"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn 非法单聊目标一律拒绝且不产生单聊() {
+        let h = dm_harness();
+        let bob_token = token_of(&h, &h.bob);
+        let guest_token = token_of(&h, &h.guest);
+        let cases = vec![
+            ("只填自己", serde_json::json!({"kind":"dm","member_ids":[h.bob.id]})),
+            ("自己填两次", serde_json::json!({"kind":"dm","member_ids":[h.bob.id, h.bob.id]})),
+            ("目标重复", serde_json::json!({"kind":"dm","member_ids":[h.carol.id, h.carol.id]})),
+            ("目标不存在", serde_json::json!({"kind":"dm","member_ids":["usr_not_exist"]})),
+            ("跨工作区目标", serde_json::json!({"kind":"dm","member_ids":[h.outsider.id]})),
+            ("已停用目标", serde_json::json!({"kind":"dm","member_ids":[h.disabled.id]})),
+            ("三人单聊", serde_json::json!({"kind":"dm","member_ids":[h.carol.id, h.dave.id]})),
+            ("空目标", serde_json::json!({"kind":"dm","member_ids":[]})),
+        ];
+        for (label, body) in cases {
+            let (status, resp) = call_json(&h, "POST", "/api/channels", &bob_token, Some(body)).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{label} 应 400，实际 {status}: {resp}"
+            );
+        }
+
+        // 访客不能发起单聊（权限表：建单聊只对 owner/admin/member）
+        let (status, resp) = call_json(
+            &h,
+            "POST",
+            "/api/channels",
+            &guest_token,
+            Some(serde_json::json!({
+                "kind": "dm",
+                "member_ids": [h.bob.id],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "访客不能发起单聊: {resp}");
+        assert_eq!(dm_count(&h), 0, "所有非法请求都不该留下单聊频道");
+    }
+
+    #[tokio::test]
+    async fn 单聊不能加第三人也不能授予旁观() {
+        let h = dm_harness();
+        let bob_token = token_of(&h, &h.bob);
+        let owner_token = token_of(&h, &h.owner);
+        let carol_token = token_of(&h, &h.carol);
+
+        // 建一条 owner + bob 的单聊（owner 是管理员，确保后续请求不是因为"没权限"被拒）
+        let (status, body) = call_json(
+            &h,
+            "POST",
+            "/api/channels",
+            &bob_token,
+            Some(serde_json::json!({
+                "kind": "dm",
+                "member_ids": [h.owner.id],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let dm: Channel = serde_json::from_value(body).unwrap();
+
+        // 1) 不能把第三人拉进单聊
+        let (status, resp) = call_json(
+            &h,
+            "POST",
+            &format!("/api/channels/{}/members", dm.id),
+            &bob_token,
+            Some(serde_json::json!({"member_ids": [h.carol.id]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "单聊不能加第三人: {resp}");
+        assert_eq!(h.state.store.channel(&dm.id).unwrap().member_ids.len(), 2);
+
+        // 2) 不能给单聊加授权（第三人旁观）
+        let (status, resp) = call_json(
+            &h,
+            "POST",
+            &format!("/api/channels/{}/grants", dm.id),
+            &owner_token,
+            Some(serde_json::json!({
+                "subject": "member",
+                "subject_id": h.carol.id,
+                "permission": "read",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "单聊不能授予旁观: {resp}");
+        assert!(
+            h.state.store.channel_grants(&dm.id).is_empty(),
+            "单聊授权列表必须为空"
+        );
+
+        // 3) 不能按团队同步成员
+        let (status, resp) = call_json(
+            &h,
+            "POST",
+            &format!("/api/channels/{}/sync-team", dm.id),
+            &owner_token,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "单聊不能同步团队: {resp}");
+
+        // 4) 成员固定两人，不能移除
+        let (status, resp) = call_json(
+            &h,
+            "DELETE",
+            &format!("/api/channels/{}/members/{}", dm.id, h.bob.id),
+            &bob_token,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "单聊成员不能移除: {resp}");
+        assert_eq!(h.state.store.channel(&dm.id).unwrap().member_ids.len(), 2);
+
+        // 5) 第三人既读不到消息，也看不到频道
+        let (status, _) = call_json(
+            &h,
+            "GET",
+            &format!("/api/channels/{}/messages", dm.id),
+            &carol_token,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "第三人不能读单聊消息");
+        let (_, list) = call_json(&h, "GET", "/api/channels", &carol_token, None).await;
+        assert!(
+            !list
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["id"] == dm.id),
+            "单聊不能出现在第三人列表里"
+        );
+    }
+
+    #[tokio::test]
+    async fn 普通成员仍可创建多人私有频道_访客不行() {
+        let h = dm_harness();
+        let bob_token = token_of(&h, &h.bob);
+        let carol_token = token_of(&h, &h.carol);
+        let guest_token = token_of(&h, &h.guest);
+
+        // 普通成员建多人私有频道：创建者自动加入 + 显式成员，共三人
+        let (status, body) = call_json(
+            &h,
+            "POST",
+            "/api/channels",
+            &bob_token,
+            Some(serde_json::json!({
+                "name": "项目组",
+                "kind": "private",
+                "member_ids": [h.carol.id, h.dave.id],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "普通成员应能建多人私有频道: {body}");
+        let private: Channel = serde_json::from_value(body).expect("解析 Channel");
+        assert_eq!(private.kind, ChannelKind::Private);
+        assert_eq!(private.member_ids.len(), 3);
+        for id in [&h.bob.id, &h.carol.id, &h.dave.id] {
+            assert!(private.member_ids.contains(id));
+        }
+        // 私有频道成员仍能按原有规则继续拉人（只有单聊被禁止）
+        let (status, body) = call_json(
+            &h,
+            "POST",
+            &format!("/api/channels/{}/members", private.id),
+            &bob_token,
+            Some(serde_json::json!({"member_ids": [h.guest.id]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "私有频道可以继续加成员: {body}");
+        let private_now: Channel = serde_json::from_value(body).unwrap();
+        assert_eq!(private_now.member_ids.len(), 4);
+
+        // 成员能看到，非成员看不到
+        let (_, list) = call_json(&h, "GET", "/api/channels", &carol_token, None).await;
+        assert!(list.as_array().unwrap().iter().any(|c| c["id"] == private.id));
+
+        // 访客不能创建任何频道（公开/私有/单聊都不行）
+        let (status, resp) = call_json(
+            &h,
+            "POST",
+            "/api/channels",
+            &guest_token,
+            Some(serde_json::json!({
+                "name": "访客频道",
+                "kind": "private",
+                "member_ids": [h.bob.id],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "访客不能建私有频道: {resp}");
+
+        // 跨工作区成员不能塞进私有频道
+        let (status, resp) = call_json(
+            &h,
+            "POST",
+            "/api/channels",
+            &bob_token,
+            Some(serde_json::json!({
+                "name": "跨区组",
+                "kind": "private",
+                "member_ids": [h.outsider.id],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "不能邀请其他工作区成员: {resp}");
+    }
+
+    #[tokio::test]
+    async fn 加密频道拒绝访客与跨工作区等非法成员() {
+        let h = dm_harness();
+        let bob_token = token_of(&h, &h.bob);
+        // 访客不能加入加密频道（permissions::allow_join_encrypted）
+        let (status, resp) = call_json(
+            &h,
+            "POST",
+            "/api/channels",
+            &bob_token,
+            Some(serde_json::json!({
+                "name": "加密组",
+                "kind": "private",
+                "encrypted": true,
+                "member_ids": [h.carol.id, h.guest.id],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "访客不能加入加密频道: {resp}");
+    }
+
 }
