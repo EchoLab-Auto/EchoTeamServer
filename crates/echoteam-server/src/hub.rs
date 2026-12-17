@@ -72,6 +72,11 @@ pub struct TaskState {
     pub trigger_message_id: Id,
     /// `Begin` 之后才有：产出的那条流式消息。
     pub message_id: Option<Id>,
+    /// Agent 侧块下标 → 存储侧块下标（`None` = 思考 / 工具等内部过程块，已丢弃不落库）。
+    ///
+    /// Agent 自己按它发出的块计数（SDK 的 `push_block` 就是自增计数），所以丢弃
+    /// 内部块后下标会错位——这张表负责把 Agent 的 `block_index` 翻译成存储下标。
+    pub block_slots: Vec<Option<usize>>,
 }
 
 #[derive(Debug, Default)]
@@ -288,6 +293,45 @@ impl Hub {
         }
         task.message_id = Some(message_id.to_string());
         Some(task.clone())
+    }
+
+    /// 记录 `Begin` 时建立的块槽位映射（Agent 下标 → 存储下标）。
+    pub fn set_block_slots(&self, task_id: &str, slots: Vec<Option<usize>>) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(task) = inner.tasks.get_mut(task_id) {
+            task.block_slots = slots;
+        }
+    }
+
+    /// 查某个 Agent 侧块下标对应的存储下标。
+    ///
+    /// - `Some(Some(i))` → 存储块 `i`；
+    /// - `Some(None)` → 该槽位是已丢弃的内部过程块；
+    /// - `None` → 没有这份记录（越界 / 老任务），调用方按原下标处理。
+    pub fn block_slot(&self, task_id: &str, index: usize) -> Option<Option<usize>> {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        inner
+            .tasks
+            .get(task_id)
+            .and_then(|task| task.block_slots.get(index).copied())
+    }
+
+    /// `PushBlock` 追加一个槽位：内部过程块记 `None`，其余记新落库的下标。
+    pub fn push_block_slot(&self, task_id: &str, slot: Option<usize>) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(task) = inner.tasks.get_mut(task_id) {
+            task.block_slots.push(slot);
+        }
+    }
+
+    /// `SetBlock` 把一个已丢弃的槽位改写成了可见块：更新映射到新落库的下标。
+    pub fn set_block_slot(&self, task_id: &str, index: usize, slot: Option<usize>) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(task) = inner.tasks.get_mut(task_id) {
+            if let Some(entry) = task.block_slots.get_mut(index) {
+                *entry = slot;
+            }
+        }
     }
 
     /// 取走某 Agent 的全部在途任务（连接断开时清理用）。

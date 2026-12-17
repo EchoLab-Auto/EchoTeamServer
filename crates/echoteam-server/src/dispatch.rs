@@ -419,6 +419,7 @@ fn dispatch_task(
         channel_id: channel.id.clone(),
         trigger_message_id: trigger.id.clone(),
         message_id: None,
+        block_slots: Vec::new(),
     }, AgentOutbound::Task { task }) {
         // 在线检查与投递之间仍可能断线或队列溢出。
         if kind != TriggerKind::Proactive {
@@ -554,7 +555,8 @@ pub fn mark_presence(state: &AppState, member_id: &str, presence: Presence) {
 
 /// 把纯文本转成一个 text 块（HTTP/WS 的便利路径共用）。
 pub fn blocks_from_input(blocks: Vec<Block>, text: Option<String>) -> Vec<Block> {
-    let mut blocks = blocks;
+    // 思考 / 工具调用是 Agent 的内部过程，不属于聊天内容：人类消息通道同样丢弃。
+    let mut blocks: Vec<Block> = blocks.into_iter().filter(|b| !b.is_internal()).collect();
     if blocks.is_empty() {
         if let Some(t) = text {
             if !t.trim().is_empty() {
@@ -731,6 +733,23 @@ mod tests {
         );
         // 纯空白不算内容
         assert!(blocks_from_input(vec![], Some("   ".into())).is_empty());
+        // 思考 / 工具块是 Agent 内部过程：人类发消息通道同样丢弃
+        let with_internal = vec![
+            Block::reasoning("想"),
+            Block::text("你好"),
+            Block::Tool {
+                call_id: "c1".into(),
+                name: "x".into(),
+                input: String::new(),
+                output: None,
+                status: ToolStatus::Running,
+                error: None,
+            },
+        ];
+        assert_eq!(
+            blocks_from_input(with_internal, None),
+            vec![Block::text("你好")]
+        );
     }
 
     #[test]

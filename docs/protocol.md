@@ -87,6 +87,13 @@ Block 是 tagged union：
 { "type": "text", "text": "你好" }
 { "type": "reasoning", "text": "先读代码再回答…" }
 { "type": "tool", "call_id": "c1", "name": "search", "input": "q=x", "output": "3 条结果", "status": "succeeded" }
+```
+
+> `reasoning` 与 `tool` 是 Agent 的内部过程块：协议仍接受（旧 Agent 不会报错），
+> 但服务端收下后直接丢弃——不落库、不广播、不进历史。
+> EchoTeam 是像 QQ 一样的输入 / 输出口，消息只承载聊天内容。
+
+```json
 { "type": "notice", "text": "任务失败：超时" }
 { "type": "attachment", "name": "a.png", "url": "/api/attachments/att_.../a.png", "mime": "image/png", "size": 1024 }
 // M4 E2EE：加密频道里的正文块。服务端只搬运，不解密也不校验内容。
@@ -223,7 +230,7 @@ POST /api/agents
 **前端渲染约定**
 
 - `message_created` 先按 `seq` 插入；`block_delta` 把 `delta` **追加**到
-  `blocks[block_index]` 的 `text`（reasoning 块同样处理）；
+  `blocks[block_index]` 的 `text`（下发的消息里只有正文等可见块）；
 - `message_state_changed` 只改状态，不重建消息；
 - `ack` 用 `client_msg_id` 对上本地乐观插入的气泡。
 
@@ -253,6 +260,11 @@ POST /api/agents
 { "type": "typing", "channel_id": "chn_…" }
 { "type": "pong" }
 ```
+
+> `begin` / `push_block` / `set_block` 里的 `reasoning`、`tool` 块会被服务端丢弃
+> （不落库、不广播、不进历史），但 Agent 侧的块下标仍按发出顺序计数：
+> 服务端会把后续 `delta` / `set_block` 的下标映射到真正落库的块，落在丢弃块上的
+> 增量与状态更新静默忽略。
 
 ### 服务端 → Agent（`AgentOutbound`）
 

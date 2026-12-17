@@ -425,6 +425,15 @@ impl Block {
         matches!(self, Block::Encrypted { .. })
     }
 
+    /// 是否为 Agent 的内部过程块（思考过程 / 工具调用）。
+    ///
+    /// EchoTeam 是「像 QQ 一样的输入 / 输出口」：这两类块是 Agent 的内部过程，
+    /// 不属于聊天内容。服务端收下后直接丢弃——不落库、不广播、不下发、不进历史。
+    /// 枚举变体保留只是为了让仍按旧协议发送它们的 Agent 不报错。
+    pub fn is_internal(&self) -> bool {
+        matches!(self, Block::Reasoning { .. } | Block::Tool { .. })
+    }
+
     /// 检索/预览用的纯文本（不含工具与思考）。
     pub fn plain_text(&self) -> Option<&str> {
         match self {

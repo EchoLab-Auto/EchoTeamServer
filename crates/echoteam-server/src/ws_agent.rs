@@ -267,23 +267,32 @@ fn handle_agent_frame(
             delta,
         } => {
             let (channel_id, message_id) = task_message(state, agent_id, &task_id)?;
+            // 思考 / 工具调用等内部过程块已丢弃：落在这些槽位上的增量静默忽略。
+            let Some(index) = stored_block_index(state, &task_id, block_index) else {
+                return Ok(());
+            };
             state
                 .store
-                .apply_delta(&message_id, block_index, &delta)
+                .apply_delta(&message_id, index, &delta)
                 .map_err(|e| err("store", e.to_string()))?;
-            dispatch::announce_delta(state, &channel_id, &message_id, block_index, &delta);
+            dispatch::announce_delta(state, &channel_id, &message_id, index, &delta);
             Ok(())
         }
         AgentInbound::PushBlock { task_id, block } => {
-            let (channel_id, message_id) = task_message(state, agent_id, &task_id)?;
-            state
+            let (_channel_id, message_id) = task_message(state, agent_id, &task_id)?;
+            if block.is_internal() {
+                // 内部过程块：占一个 Agent 侧槽位，但不落库、不广播
+                state.hub.push_block_slot(&task_id, None);
+                return Ok(());
+            }
+            let index = state
                 .store
                 .push_block(&message_id, block)
                 .map_err(|e| err("store", e.to_string()))?;
+            state.hub.push_block_slot(&task_id, Some(index));
             if let Some(msg) = state.store.message(&message_id) {
                 dispatch::announce_update(state, &msg);
             }
-            let _ = channel_id;
             Ok(())
         }
         AgentInbound::SetBlock {
@@ -291,15 +300,35 @@ fn handle_agent_frame(
             block_index,
             block,
         } => {
-            let (channel_id, message_id) = task_message(state, agent_id, &task_id)?;
-            state
-                .store
-                .set_block(&message_id, block_index, block)
-                .map_err(|e| err("store", e.to_string()))?;
-            if let Some(msg) = state.store.message(&message_id) {
-                dispatch::announce_update(state, &msg);
+            let (_channel_id, message_id) = task_message(state, agent_id, &task_id)?;
+            // 想改写成内部过程块：不落库，原槽位保持原样
+            if !block.is_internal() {
+                match state.hub.block_slot(&task_id, block_index) {
+                    Some(Some(index)) => {
+                        state
+                            .store
+                            .set_block(&message_id, index, block)
+                            .map_err(|e| err("store", e.to_string()))?;
+                    }
+                    Some(None) => {
+                        // 已丢弃的槽位被改成可见内容：作为新块补存，并更新槽位映射
+                        let index = state
+                            .store
+                            .push_block(&message_id, block)
+                            .map_err(|e| err("store", e.to_string()))?;
+                        state.hub.set_block_slot(&task_id, block_index, Some(index));
+                    }
+                    None => {
+                        state
+                            .store
+                            .set_block(&message_id, block_index, block)
+                            .map_err(|e| err("store", e.to_string()))?;
+                    }
+                }
+                if let Some(msg) = state.store.message(&message_id) {
+                    dispatch::announce_update(state, &msg);
+                }
             }
-            let _ = channel_id;
             Ok(())
         }
         AgentInbound::RequestApproval {
@@ -365,6 +394,11 @@ fn handle_agent_frame(
             }
             crate::permissions::allow_post_channel(state, &member, &channel)
                 .map_err(|d| err(d.code, d.message))?;
+            // 思考 / 工具调用是内部过程，不进消息内容
+            let blocks: Vec<Block> = blocks.into_iter().filter(|b| !b.is_internal()).collect();
+            if blocks.is_empty() {
+                return Err(err("empty", "消息内容为空"));
+            }
             let mentions = state.store.resolve_mentions(&channel.workspace_id, &blocks);
             let depth = match &reply_to {
                 Some(parent) => state
@@ -528,13 +562,26 @@ fn begin(
         mentions: Vec::new(),
         client_msg_id: None,
     };
+    // 思考 / 工具调用是 Agent 的内部过程：EchoTeam 是 QQ 式的输入输出口，不保留。
+    // Agent 自己按它发出的块计数（SDK 的块下标就是自增计数），所以这里记下
+    // 「Agent 下标 → 存储下标」的槽位映射，后续 delta / set_block 才能对得上。
+    let mut slots: Vec<Option<usize>> = Vec::with_capacity(blocks.len());
+    let mut kept: Vec<Block> = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        if block.is_internal() {
+            slots.push(None);
+        } else {
+            slots.push(Some(kept.len()));
+            kept.push(block);
+        }
+    }
     let message = state
         .store
         .insert_message(
             &channel.workspace_id,
             &task.channel_id,
             agent_id,
-            blocks,
+            kept,
             MessageState::Streaming,
             echoteam_domain::store::NewMessage {
                 reply_to: Some(task.trigger_message_id.clone()),
@@ -548,8 +595,20 @@ fn begin(
         let _ = state.store.recall_message(&message.id);
         return Err(err("already_begun", "该任务已经 Begin 过"));
     }
+    state.hub.set_block_slots(task_id, slots);
     dispatch::announce_message(state, &message);
     Ok(())
+}
+
+/// Agent 侧块下标 → 存储侧块下标；`None` = 该槽位是已丢弃的内部过程块。
+///
+/// 没有槽位记录（越界 / 老任务）时按原下标交给存储层，由它判定「块不存在」。
+fn stored_block_index(state: &AppState, task_id: &str, index: usize) -> Option<usize> {
+    match state.hub.block_slot(task_id, index) {
+        Some(Some(stored)) => Some(stored),
+        Some(None) => None,
+        None => Some(index),
+    }
 }
 
 fn request_approval(
@@ -656,6 +715,108 @@ fn message_payload(message: &echoteam_domain::model::Message) -> serde_json::Val
 #[cfg(test)]
 mod tests {
     use super::*;
+    use echoteam_domain::model::{AgentProfile, Block, Member};
+    use serde_json::json;
+
+    /// 建一个带 Agent 成员与在途任务的最小运行环境，返回 (state, agent_id, channel_id)。
+    fn task_env() -> (AppState, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::Config {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let auth = echoteam_domain::TokenAuthority::new(config.token_secret.clone(), config.token_ttl_secs);
+        let state = AppState::new(
+            echoteam_domain::Store::in_memory(),
+            crate::hub::Hub::new(),
+            auth,
+            config,
+            None,
+        );
+        let (ws, _owner, general) = state
+            .store
+            .bootstrap_workspace("T", "admin", "pw")
+            .unwrap();
+        let agent = Member::new_agent("echo", "Echo", AgentProfile::new("d")).in_workspace(&ws.id);
+        state.store.add_member(&agent).unwrap();
+        // 保留接收端：投递用 try_send，接收端被丢弃会投递失败
+        let _agent_conn = state.hub.register_agent(&agent.id, Default::default());
+        assert!(state.hub.dispatch_task(
+            crate::hub::TaskState {
+                task_id: "tsk_test".into(),
+                agent_id: agent.id.clone(),
+                channel_id: general.id.clone(),
+                trigger_message_id: String::new(),
+                message_id: None,
+                block_slots: Vec::new(),
+            },
+            AgentOutbound::Ping,
+        ));
+        (state, agent.id, general.id)
+    }
+
+    #[test]
+    fn internal_blocks_are_dropped_and_agent_indices_still_line_up() {
+        let (state, agent_id, channel_id) = task_env();
+        let store = &state.store;
+        let task_id = "tsk_test";
+        let send = |frame: serde_json::Value| handle_agent_frame(&state, &agent_id, &frame.to_string());
+
+        // 初始块：0 正文 + 1 思考 + 2 工具 → 只落库正文
+        send(json!({"type": "begin", "task_id": task_id, "blocks": [
+            {"type": "text", "text": ""},
+            {"type": "reasoning", "text": "先想想"},
+            {"type": "tool", "call_id": "c1", "name": "clock", "input": "x", "status": "running"}
+        ]}))
+        .unwrap();
+        let message_id = state.hub.task(task_id).unwrap().message_id.unwrap();
+        assert_eq!(store.message(&message_id).unwrap().blocks, vec![Block::text("")]);
+
+        // 落在思考 / 工具槽位上的增量：静默忽略；正文槽位正常追加
+        send(json!({"type": "delta", "task_id": task_id, "block_index": 1, "delta": "想"})).unwrap();
+        send(json!({"type": "delta", "task_id": task_id, "block_index": 2, "delta": "x"})).unwrap();
+        assert_eq!(store.message(&message_id).unwrap().blocks, vec![Block::text("")]);
+        send(json!({"type": "delta", "task_id": task_id, "block_index": 0, "delta": "你好"})).unwrap();
+        assert_eq!(store.message(&message_id).unwrap().blocks, vec![Block::text("你好")]);
+
+        // 追加内部块（下标 3、4）不落库；下标 5 是新正文块，增量落在存储下标 1 上
+        send(json!({"type": "push_block", "task_id": task_id,
+            "block": {"type": "reasoning", "text": "再想想"}})).unwrap();
+        send(json!({"type": "push_block", "task_id": task_id,
+            "block": {"type": "tool", "call_id": "c2", "name": "echo", "input": "hi", "status": "succeeded"}})).unwrap();
+        send(json!({"type": "push_block", "task_id": task_id,
+            "block": {"type": "text", "text": "第二段"}})).unwrap();
+        send(json!({"type": "delta", "task_id": task_id, "block_index": 5, "delta": "！"})).unwrap();
+        assert_eq!(
+            store.message(&message_id).unwrap().blocks,
+            vec![Block::text("你好"), Block::text("第二段！")]
+        );
+
+        // 已丢弃的槽位被改写成可见内容：补存；工具块状态更新被忽略；可见块正常改写
+        send(json!({"type": "set_block", "task_id": task_id, "block_index": 1,
+            "block": {"type": "text", "text": "改写"}})).unwrap();
+        send(json!({"type": "set_block", "task_id": task_id, "block_index": 2,
+            "block": {"type": "tool", "call_id": "c1", "name": "clock", "input": "x", "status": "succeeded"}})).unwrap();
+        send(json!({"type": "set_block", "task_id": task_id, "block_index": 0,
+            "block": {"type": "text", "text": "改过"}})).unwrap();
+        assert_eq!(
+            store.message(&message_id).unwrap().blocks,
+            vec![Block::text("改过"), Block::text("第二段！"), Block::text("改写")]
+        );
+
+        // 主动发言：只有内部块 → 拒绝；带正文 → 只存正文
+        let only_internal = send(json!({"type": "send_message", "channel_id": channel_id,
+            "blocks": [{"type": "reasoning", "text": "只想不说"}]}));
+        assert!(matches!(only_internal, Err(AgentOutbound::Error { .. })));
+        send(json!({"type": "send_message", "channel_id": channel_id, "blocks": [
+            {"type": "reasoning", "text": "想"},
+            {"type": "tool", "call_id": "c3", "name": "echo", "input": "hi", "status": "succeeded"},
+            {"type": "text", "text": "嗨"}
+        ]}))
+        .unwrap();
+        let latest = store.channel_messages(&channel_id, None, 10).0.pop().unwrap();
+        assert_eq!(latest.blocks, vec![Block::text("嗨")]);
+    }
 
     #[test]
     fn message_payload_contains_core_fields() {

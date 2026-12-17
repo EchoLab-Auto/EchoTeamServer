@@ -170,8 +170,11 @@ async function main() {
   );
   check('Agent 消息落库', !!stored);
   check('正文含标记', stored?.blocks?.[0]?.text?.includes(marker));
-  check('有推理块', stored?.blocks?.some((b) => b.type === 'reasoning'));
-  check('工具块成功', stored?.blocks?.find((b) => b.type === 'tool')?.status === 'succeeded');
+  check(
+    '不含思考/工具块（内部过程不进消息）',
+    !stored?.blocks?.some((b) => b.type === 'reasoning' || b.type === 'tool'),
+    JSON.stringify(stored?.blocks?.map((b) => b.type))
+  );
   check('final 状态', stored?.state === 'final');
 
   head('M1 · 未读 / 编辑 / 撤回 / 搜索');

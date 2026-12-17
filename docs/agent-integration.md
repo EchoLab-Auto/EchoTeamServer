@@ -37,7 +37,6 @@ tokio = { version = "1", features = ["full"] }
 ```rust
 use std::time::Duration;
 use echoteam_agent_sdk::{run_agent, TaskContext};
-use echoteam_domain::model::Block;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -49,20 +48,16 @@ async fn handle(ctx: TaskContext) -> anyhow::Result<()> {
     let prompt = ctx.trigger_text();
 
     ctx.begin_text()?;                                    // 建流式消息（块 0）
-    let r = ctx.push_block(Block::Reasoning {             // 块 1：思考
-        text: "先判断这是不是需要工具的问题。".into(),
-    })?;
-    ctx.stream(r, "……", 2, Duration::from_millis(15)).await?;
-
-    let t = ctx.tool_start("c1", "read_diff", "origin/main")?;   // 块 2：工具
     let out = run_my_tool(&prompt).await;
-    ctx.tool_finish(t, "c1", "read_diff", "origin/main", out)?;
-
-    ctx.stream(0, "这是结果……", 3, Duration::from_millis(20)).await?;
+    ctx.stream(0, &format!("这是结果：{out}"), 3, Duration::from_millis(20)).await?;
     ctx.finish()?;
     Ok(())
 }
 ```
+
+> 思考过程与工具调用是 Agent 的内部过程：`push_block(Block::Reasoning / Tool)`、
+> `tool_start` 等 API 仍可调用（不会报错），但服务端收下即丢弃，
+> 消息里只有正文。EchoTeam 是像 QQ 一样的输入 / 输出口。
 
 SDK 负责：连接、注册、指数退避重连、心跳回帧、`begin/delta/end` 时序、
 块下标维护、任务并发（每个任务一个 tokio task）。
@@ -110,8 +105,8 @@ for frame in ws:
 | 能力 | 客户端行为 | 不声明却发对应帧 |
 | --- | --- | --- |
 | `streaming` | 逐字增长的气泡 + 光标 | 仍能工作，只是前端可能批量渲染 |
-| `reasoning` | 折叠的「思考过程」块 | 推理块会以普通块显示，语义丢失 |
-| `tool_calls` | 折叠的工具块 + 状态徽标 | 工具块仍显示，但没有状态色 |
+| `reasoning` | 不展示（思考过程属于 Agent 内部，服务端丢弃） | 同左：块被丢弃 |
+| `tool_calls` | 不展示（工具调用属于 Agent 内部，服务端丢弃） | 同左：块被丢弃 |
 | `proactive` | 成员面板标注「主动」 | 需要自己去 `subscriptions` 里指定频道 |
 
 ## 5. 三种触发方式

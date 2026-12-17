@@ -151,6 +151,9 @@ impl Store {
         state: MessageState,
         extra: NewMessage,
     ) -> Result<Message, StoreError> {
+        // EchoTeam 是 QQ 式的输入 / 输出口：思考过程与工具调用是 Agent 的内部过程，
+        // 不是聊天内容——任何入库路径都不落盘（不广播、不下发、不进历史）。
+        let blocks: Vec<Block> = blocks.into_iter().filter(|b| !b.is_internal()).collect();
         let blocks_json = to_json(&blocks)?;
         let agent_run_json = match &extra.meta.agent_run {
             Some(r) => Some(to_json(r)?),
@@ -302,6 +305,8 @@ impl Store {
         blocks: Vec<Block>,
         mentions: Vec<String>,
     ) -> Result<Message, StoreError> {
+        // 同 insert_message：内部过程块不落盘（编辑时客户端即使带回来也丢掉）。
+        let blocks: Vec<Block> = blocks.into_iter().filter(|b| !b.is_internal()).collect();
         let now = now_millis();
         self.tx(|tx| {
             let changed = tx.execute(
@@ -788,5 +793,57 @@ mod tests {
         store.update_member(&disabled).unwrap();
         assert!(store.visible_channels(&ws, &bob.id).is_empty());
         assert!(store.unread_summary(&ws, &bob.id).is_empty(), "停用账号不该拿到任何未读汇总");
+    }
+
+    #[test]
+    fn internal_process_blocks_are_never_stored() {
+        let (store, ws, owner, channel) = setup();
+        let tool = Block::Tool {
+            call_id: "c1".into(),
+            name: "clock".into(),
+            input: "x".into(),
+            output: None,
+            status: crate::model::ToolStatus::Running,
+            error: None,
+        };
+        // 入库：思考 / 工具块被丢弃，只留正文
+        let msg = store
+            .insert_message(
+                &ws,
+                &channel,
+                &owner,
+                vec![Block::text("你好"), Block::reasoning("想"), tool.clone()],
+                MessageState::Final,
+                NewMessage::default(),
+            )
+            .unwrap();
+        assert_eq!(store.message(&msg.id).unwrap().blocks, vec![Block::text("你好")]);
+
+        // 编辑整份替换：同样丢弃（客户端即使带回来也不落盘）
+        let edited = store
+            .replace_blocks(
+                &msg.id,
+                vec![Block::reasoning("再想"), Block::text("改过"), tool.clone()],
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(edited.blocks, vec![Block::text("改过")]);
+
+        // 老库里的历史数据：启动清理把内部过程块剔掉
+        let legacy = serde_json::json!([
+            {"type": "reasoning", "text": "旧思考"},
+            {"type": "text", "text": "旧正文"},
+            {"type": "tool", "call_id": "c9", "name": "x", "status": "succeeded"}
+        ])
+        .to_string();
+        store
+            .conn()
+            .execute(
+                "UPDATE messages SET blocks = ?2 WHERE id = ?1",
+                rusqlite::params![msg.id, legacy],
+            )
+            .unwrap();
+        crate::store::strip_internal_blocks(&store.conn()).unwrap();
+        assert_eq!(store.message(&msg.id).unwrap().blocks, vec![Block::text("旧正文")]);
     }
 }

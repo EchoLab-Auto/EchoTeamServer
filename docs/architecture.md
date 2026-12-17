@@ -48,7 +48,8 @@ crates/
 ```text
 Workspace ──* Member        (kind: human | agent；role: owner|admin|member|guest)
           ──* Channel        (kind: public | private | dm；encrypted: bool)
-                ──* Message  (blocks: text | reasoning | tool | notice | attachment | encrypted)
+                ──* Message  (blocks: text | notice | attachment | encrypted；
+                             reasoning / tool 是内部过程，收下即丢弃、不落库)
                       ──* Attachment
           ──* ReadCursor / Approval / AuditEntry / Webhook / ChannelKey / Call
 ```

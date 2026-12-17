@@ -130,8 +130,15 @@ async function main() {
   check('Agent 在批准后继续完成', !!cleanupMsg);
   await sleep(300);
   const msgs = await must(`/api/channels/${general.id}/messages?limit=5`, { token });
-  const cleanupStore = msgs.messages.find((m) => m.sender_id === echo.id && m.blocks?.some((b) => b.name === 'cleanup'));
-  check('工具块为成功状态', cleanupStore?.blocks?.find((b) => b.type === 'tool')?.status === 'succeeded');
+  const cleanupStore = msgs.messages.find(
+    (m) => m.sender_id === echo.id && JSON.stringify(m.blocks ?? []).includes('批准'),
+  );
+  check('批准后的回复已落库', !!cleanupStore);
+  check(
+    '回复不含思考/工具块',
+    !cleanupStore?.blocks?.some((b) => b.type === 'reasoning' || b.type === 'tool'),
+    JSON.stringify(cleanupStore?.blocks?.map((b) => b.type))
+  );
 
   // 重复决定必须被拒
   const twice = await api(`/api/approvals/${req.approval.id}`, {
@@ -159,10 +166,11 @@ async function main() {
   check('拒绝生效', rejected.status === 'rejected');
   await sleep(2500);
   const msgs2 = await must(`/api/channels/${general.id}/messages?limit=5`, { token });
-  const rejectedTool = msgs2.messages
+  const rejectedNote = msgs2.messages
+    .filter((m) => m.sender_id === echo.id)
     .flatMap((m) => m.blocks ?? [])
-    .find((b) => b.type === 'tool' && b.name === 'cleanup' && b.status === 'failed');
-  check('Agent 收到拒绝并标记失败', !!rejectedTool, rejectedTool?.error ?? '');
+    .find((b) => b.type === 'text' && String(b.text ?? '').includes('拒绝'));
+  check('Agent 收到拒绝并回复', !!rejectedNote, rejectedNote?.text ?? '');
 
   // ══════════════════ M2 · 多轮上下文 ══════════════════
   head('M2 · 多轮上下文与 Agent 互相 @');

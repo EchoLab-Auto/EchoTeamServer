@@ -448,17 +448,19 @@ impl Store {
         // 只读频道（2026-12）。同一类坑的第二个实例：漏了就是
         // `INSERT INTO channels ... readonly` 当场报错、**建频道直接失败**。
         // 默认 0 = 现状，老库升上来行为不变。
-        ensure_column(&conn, "channels", "readonly", "INTEGER NOT NULL DEFAULT 0")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
+        // 老库里可能还留着思考过程 / 工具调用块（早期协议允许落库）。EchoTeam 是
+        // QQ 式的输入输出口：这些内部过程块不属于消息内容，启动时顺手清掉（幂等，
+        // 正常库一条都扫不到）。
+        strip_internal_blocks(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             path,
         })
     }
-
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
@@ -569,6 +571,34 @@ fn ensure_column(
     drop(stmt);
     if !exists {
         conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
+    }
+    Ok(())
+}
+
+/// 把历史消息里的思考过程 / 工具调用块剔掉（EchoTeam 只承载聊天内容）。
+///
+/// 只在真的存在这类块时才写库：正常库 `WHERE EXISTS` 先过滤，一条 UPDATE 都没有。
+fn strip_internal_blocks(conn: &Connection) -> Result<(), StoreError> {
+    let rows: Vec<(String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, blocks FROM messages WHERE EXISTS ( \
+                 SELECT 1 FROM json_each(messages.blocks) \
+                 WHERE json_extract(value, '$.type') IN ('reasoning', 'tool'))",
+        )?;
+        let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        mapped.collect::<Result<Vec<_>, _>>()?
+    };
+    for (id, raw) in rows {
+        let Ok(blocks) = serde_json::from_str::<Vec<crate::model::Block>>(&raw) else {
+            continue; // 坏数据不在这里修：读路径自会跳过
+        };
+        let kept: Vec<crate::model::Block> =
+            blocks.into_iter().filter(|b| !b.is_internal()).collect();
+        let json = serde_json::to_string(&kept).unwrap_or_else(|_| "[]".to_string());
+        conn.execute(
+            "UPDATE messages SET blocks = ?2 WHERE id = ?1",
+            rusqlite::params![id, json],
+        )?;
     }
     Ok(())
 }

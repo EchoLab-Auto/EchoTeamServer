@@ -113,7 +113,10 @@ impl TaskContext {
         }])
     }
 
-    /// 用自定义的初始块建消息（例如你想一开始就带一个 reasoning 块）。
+    /// 用自定义的初始块建消息。
+    ///
+    /// 思考（`Block::Reasoning`）与工具（`Block::Tool`）块属于 Agent 内部过程：
+    /// 服务端接受但丢弃，不会落库或展示。
     pub fn begin(&self, blocks: Vec<Block>) -> anyhow::Result<()> {
         self.blocks.store(blocks.len(), Ordering::SeqCst);
         self.send(AgentInbound::Begin {
@@ -131,7 +134,10 @@ impl TaskContext {
         })
     }
 
-    /// 追加一个新块，返回它的下标（用于 reasoning / tool 这类后加的段）。
+    /// 追加一个新块，返回它的下标。
+    ///
+    /// 思考 / 工具块仍可调用（不会报错），但服务端会丢弃它们；
+    /// 下标仍按发出顺序计数，后续 `delta` / `set_block` 不会错位。
     pub fn push_block(&self, block: Block) -> anyhow::Result<usize> {
         let index = self.blocks.fetch_add(1, Ordering::SeqCst);
         self.send(AgentInbound::PushBlock {
