@@ -244,10 +244,8 @@ impl WorkspacePayload for Message {
 /// - 单聊 → `Dm`；
 /// - `proactive` 且（无订阅限制或订阅了该频道）→ `Proactive`。
 ///
-/// 三类边界必须显式处理，否则会静默失效：
-/// - **加密频道**：Agent 拿不到密钥，不派发（回一条说明）；
-/// - **深度超限**：不再继续，回一条说明；
-/// - **Agent 离线**：回 `agent_offline`，消息本身已落库。
+/// 后台订阅无法唤醒时静默跳过；只有明确请求才回报离线或不可达。
+/// 消息在此之前已经落库。
 pub fn wake_agents(state: &AppState, channel: &Channel, trigger: &Message) {
     let triggerer = trigger.sender_id.clone();
     let targets = state.store.agents_to_wake(channel, trigger);
@@ -257,8 +255,22 @@ pub fn wake_agents(state: &AppState, channel: &Channel, trigger: &Message) {
     let is_dm = channel.kind == ChannelKind::Dm;
 
     for (agent_id, mentioned) in targets {
-        if agent_id == trigger.sender_id {
-            continue; // 防自激
+        if agent_id == trigger.sender_id || !channel.member_ids.contains(&agent_id) {
+            continue; // 不向会话外的 Agent 转交消息和历史
+        }
+        let kind = if mentioned {
+            TriggerKind::Mention
+        } else if is_dm {
+            TriggerKind::Dm
+        } else {
+            TriggerKind::Proactive
+        };
+        // 后台订阅不是用户发起的请求；单个订阅者不可用不能影响其余目标。
+        let online = state.hub.agent_online(&agent_id);
+        if kind == TriggerKind::Proactive
+            && (!online || channel.encrypted || trigger.depth >= MAX_AGENT_DEPTH)
+        {
+            continue;
         }
         let agent_name = state
             .store
@@ -294,21 +306,14 @@ pub fn wake_agents(state: &AppState, channel: &Channel, trigger: &Message) {
             continue;
         }
 
-        let kind = if mentioned {
-            TriggerKind::Mention
-        } else if is_dm {
-            TriggerKind::Dm
-        } else {
-            TriggerKind::Proactive
-        };
 
         // ③ 离线
-        if !state.hub.agent_online(&agent_id) {
+        if !online {
             state.hub.send_to_member(
                 &triggerer,
                 &ServerFrame::error(
                     "agent_offline",
-                    format!("{agent_name} 当前不在线，消息已保存但不会得到回复"),
+                    format!("消息已保存。{agent_name} 当前离线，无法回复这条消息。"),
                 ),
             );
             state.hub.send_to_member(
@@ -415,10 +420,13 @@ fn dispatch_task(
         trigger_message_id: trigger.id.clone(),
         message_id: None,
     }, AgentOutbound::Task { task }) {
-        state.hub.send_to_member(
-            &trigger.sender_id,
-            &ServerFrame::error("agent_unreachable", format!("{agent_name} 的连接已断开")),
-        );
+        // 在线检查与投递之间仍可能断线或队列溢出。
+        if kind != TriggerKind::Proactive {
+            state.hub.send_to_member(
+                &trigger.sender_id,
+                &ServerFrame::error("agent_unreachable", format!("消息已保存，但暂时无法投递给 {agent_name}。")),
+            );
+        }
         return;
     }
 
@@ -601,20 +609,11 @@ pub fn mark_tool_pending_approval(blocks: &mut [Block], call_id: &str, reason: &
 ///
 /// 由 `main` 里的后台 worker 异步投递，这里只落库，保证请求路径不变慢。
 pub fn publish_event(state: &AppState, event: &str, payload: serde_json::Value) {
-    let workspace_id = payload
-        .get("workspace_id")
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .or_else(|| {
-            payload
-                .get("channel_id")
-                .and_then(|v| v.as_str())
-                .and_then(|cid| state.store.channel(cid))
-                .map(|c| c.workspace_id)
-        });
-    let Some(workspace_id) = workspace_id else {
-        return;
-    };
+    // 工作区级 Webhook 不是私聊或私有群成员。
+    let Some(id) = payload.get("channel_id").and_then(|v| v.as_str()) else { return };
+    let Some(channel) = state.store.channel(id) else { return };
+    if channel.kind != ChannelKind::Public { return; }
+    let workspace_id = channel.workspace_id;
     let hooks = state.store.webhooks_of(&workspace_id);
     for hook in hooks {
         if !hook.matches(event) {
@@ -633,6 +632,55 @@ pub fn publish_event(state: &AppState, event: &str, payload: serde_json::Value) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_subscriptions_do_not_mask_direct_requests() {
+        use crate::{config::Config, hub::Hub};
+        use echoteam_domain::{Store, TokenAuthority};
+        use echoteam_domain::model::{AgentProfile, Member, MessageMeta, MessageState};
+        use echoteam_domain::store::NewMessage;
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { data_dir: dir.path().into(), ..Default::default() };
+        let auth = TokenAuthority::new(config.token_secret.clone(), config.token_ttl_secs);
+        let state = AppState::new(Store::in_memory(), Hub::new(), auth, config, None);
+        let store = &state.store;
+        let (ws, owner, general) = store.bootstrap_workspace("T", "admin", "pw").unwrap();
+        let mut profile = AgentProfile::new("watcher");
+        profile.capabilities.proactive = true;
+        let watcher = Member::new_agent("watch", "Watcher", profile).in_workspace(&ws.id);
+        let alice = Member::new_agent("alice", "Alice", AgentProfile::new("helper")).in_workspace(&ws.id);
+        store.add_member(&watcher).unwrap();
+        store.add_member(&alice).unwrap();
+        let room = store.channel(&general.id).unwrap();
+        let dm = store.create_channel(&ws.id, "dm", ChannelKind::Dm,
+            vec![owner.id.clone(), watcher.id.clone()]).unwrap();
+        let (_, _, mut frames) = state.hub.register_client(&owner.id);
+        let send = |ch: &Channel, text: &str| {
+            let blocks = vec![Block::text(text)];
+            let mentions = store.resolve_mentions(&ws.id, &blocks);
+            let msg = store.insert_message(&ws.id, &ch.id, &owner.id, blocks, MessageState::Final,
+                NewMessage { meta: MessageMeta { mentions, ..Default::default() }, ..Default::default() }).unwrap();
+            wake_agents(&state, ch, &msg);
+            msg
+        };
+        let plain = send(&room, "hello");
+        assert!(frames.is_empty());
+        for (ch, text) in [(&room, "@watch hello"), (&dm, "hello")] {
+            send(ch, text);
+            assert!(matches!(frames.try_recv(), Ok(ServerFrame::Error { code, .. }) if code == "agent_offline"));
+            assert!(matches!(frames.try_recv(), Ok(ServerFrame::AgentActivity { .. })));
+        }
+        dispatch_task(&state, &room, &plain, &watcher.id, "Watcher", TriggerKind::Proactive);
+        assert!(frames.is_empty());
+        assert_eq!(state.hub.stats().tasks, 0);
+        let (_, _stop, mut inbox) = state.hub.register_agent(&alice.id, Default::default());
+        send(&room, "@alice hello");
+        assert!(matches!(inbox.try_recv(), Ok(AgentOutbound::Task { task }) if task.trigger.kind == TriggerKind::Mention));
+        while let Ok(frame) = frames.try_recv() { assert!(!matches!(frame, ServerFrame::Error { .. })); }
+        let (_, _stop, mut watch) = state.hub.register_agent(&watcher.id, Default::default());
+        send(&room, "hello");
+        assert!(matches!(watch.try_recv(), Ok(AgentOutbound::Task { task }) if task.trigger.kind == TriggerKind::Proactive));
+    }
 
     #[test]
     fn grant_only_unread_reaches_both_devices_until_revoked() {
