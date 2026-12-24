@@ -201,9 +201,43 @@ async fn upload(
 
 // ─────────────────────────── 下载 ───────────────────────────
 
+/// 附件下载的鉴权：人类成员令牌（JWT）或 Agent 令牌（`atk_…`）。
+///
+/// 单独一个提取器而不是扩大 `Authed`：Agent 令牌只代表 Agent 自己，不该能调
+/// 发消息、管理成员这些人类接口；附件是 Agent 需要读的那一份 HTTP 资源
+/// （图片交给视觉模型，文件落盘读内容）。权限仍走 `serve()` 的同一套频道
+/// 可见性检查——「这个 Agent 能读这个频道」才能下这个附件。
+pub struct DownloadAuthed {
+    pub member: echoteam_domain::model::Member,
+}
+
+impl axum::extract::FromRequestParts<AppState> for DownloadAuthed {
+    type Rejection = ApiFailure;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let token = crate::http::request_token(parts)
+            .ok_or_else(|| ApiFailure::unauthorized("缺少 Authorization: Bearer 令牌"))?;
+        let member = match state.auth.verify(&token) {
+            Ok(claims) => state.store.member(&claims.member_id),
+            Err(_) => {
+                let hash = crate::bootstrap::token_hash(&token);
+                state.store.member_by_agent_token(&hash)
+            }
+        }
+        .ok_or_else(|| ApiFailure::unauthorized("令牌无效或成员不存在"))?;
+        if member.disabled {
+            return Err(ApiFailure::unauthorized("该账号已被停用"));
+        }
+        Ok(DownloadAuthed { member })
+    }
+}
+
 async fn download(
     State(state): State<AppState>,
-    Authed { member }: Authed,
+    DownloadAuthed { member }: DownloadAuthed,
     Path(id): Path<String>,
 ) -> Result<Response, ApiFailure> {
     serve(&state, &member, &path_param(Path(id), "附件 id")?).await
@@ -211,7 +245,7 @@ async fn download(
 
 async fn download_named(
     State(state): State<AppState>,
-    Authed { member }: Authed,
+    DownloadAuthed { member }: DownloadAuthed,
     Path((id, _name)): Path<(String, String)>,
 ) -> Result<Response, ApiFailure> {
     serve(&state, &member, &path_param(Path(id), "附件 id")?).await
@@ -517,5 +551,86 @@ mod tests {
         let url = attachment_url(&record);
         assert!(url.starts_with("/api/attachments/att_1/"));
         assert!(!url.contains(' '), "URL 里不能有未编码空格");
+    }
+
+    /// Agent 令牌（`atk_…`）也能下载附件：只能下它能读的频道里的，
+    /// 私有频道（它不是成员）里的附件仍然 403。
+    #[tokio::test]
+    async fn agent_token_downloads_only_attachments_of_channels_it_can_read() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use echoteam_domain::model::{AgentProfile, ChannelKind, Member};
+        use echoteam_domain::{Store, TokenAuthority};
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::Config {
+            data_dir: dir.path().to_path_buf(),
+            token_secret: "test-secret".into(),
+            ..Default::default()
+        };
+        let store = Store::open(Some(config.document_path())).unwrap();
+        let (ws, owner, general) = store.bootstrap_workspace("T", "admin", "pw").unwrap();
+        let agent = Member::new_agent("echo", "Echo", AgentProfile::new("d")).in_workspace(&ws.id);
+        store.add_member(&agent).unwrap();
+        let (token, cred) = crate::bootstrap::mint_agent_credential(&agent.id);
+        store.set_agent_credential(&cred).unwrap();
+        let secret = store
+            .create_channel(&ws.id, "secret", ChannelKind::Private, vec![owner.id.clone()])
+            .unwrap();
+        let record = |id: &str, channel: &str| AttachmentRecord {
+            id: id.into(),
+            workspace_id: ws.id.clone(),
+            channel_id: Some(channel.into()),
+            message_id: None,
+            uploader_id: owner.id.clone(),
+            filename: "a.txt".into(),
+            mime: "text/plain".into(),
+            size: 5,
+            sha256: "x".into(),
+            storage_path: format!("aa/{id}"),
+            created_at: 0,
+        };
+        let uploads = config.data_dir.join("uploads/aa");
+        std::fs::create_dir_all(&uploads).unwrap();
+        std::fs::write(uploads.join("att_a"), b"hello").unwrap();
+        std::fs::write(uploads.join("att_b"), b"hello").unwrap();
+        store.insert_attachment(&record("att_a", &general.id)).unwrap();
+        store.insert_attachment(&record("att_b", &secret.id)).unwrap();
+        let auth = TokenAuthority::new(config.token_secret.clone(), config.token_ttl_secs);
+        let state = AppState::new(store, crate::hub::Hub::new(), auth, config, None);
+
+        let get = |uri: &str| {
+            Request::builder()
+                .uri(uri)
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        let ok = router()
+            .with_state(state.clone())
+            .oneshot(get("/api/attachments/att_a/a.txt"))
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(ok.into_body(), 1024).await.unwrap();
+        assert_eq!(&bytes[..], b"hello");
+
+        let denied = router()
+            .with_state(state.clone())
+            .oneshot(get("/api/attachments/att_b/a.txt"))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "不是成员的私有频道附件不能下");
+
+        // 伪造令牌：一律 401
+        let forged = Request::builder()
+            .uri("/api/attachments/att_a/a.txt")
+            .header("authorization", "Bearer atk_forged")
+            .body(Body::empty())
+            .unwrap();
+        let res = router().with_state(state.clone()).oneshot(forged).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     }
 }

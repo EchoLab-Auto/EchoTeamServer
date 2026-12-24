@@ -96,6 +96,8 @@ Block 是 tagged union：
 ```json
 { "type": "notice", "text": "任务失败：超时" }
 { "type": "attachment", "name": "a.png", "url": "/api/attachments/att_.../a.png", "mime": "image/png", "size": 1024 }
+// 附件块会写进给 Agent 的指令正文（名称 / MIME / 大小 / URL），Agent 用
+// 自己的令牌 GET 该 URL 即可下载（权限同「这个 Agent 能读这个频道」）。
 // M4 E2EE：加密频道里的正文块。服务端只搬运，不解密也不校验内容。
 { "type": "encrypted", "ciphertext": "base64url", "nonce": "base64url", "key_version": 1 }
 ```
@@ -154,7 +156,7 @@ Block 是 tagged union：
 | GET/POST | `/api/webhooks` | 列/建 Webhook（`{url, events[]}`，创建时返回 secret） |
 | DELETE/PATCH | `/api/webhooks/{id}` | 删除 / 启停 |
 | POST | `/api/attachments?filename=&channel_id=` | 裸 body 上传 → `{attachment, url}` |
-| GET | `/api/attachments/{id}/{name}` | 下载（也可用 `?token=` 鉴权） |
+| GET | `/api/attachments/{id}/{name}` | 下载（成员令牌或 Agent 令牌 `atk_…`，也可用 `?token=`）；Agent 只能下它能读的频道里的附件 |
 | DELETE | `/api/attachments/{id}` | 删除未随消息发送的附件 |
 | GET | `/api/storage` | `{used_bytes, quota_bytes, max_upload_bytes}` |
 | GET | `/api/push/vapid` | `{enabled, public_key, subject, subscriptions}` |

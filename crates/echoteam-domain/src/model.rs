@@ -441,6 +441,22 @@ impl Block {
             Block::Tool { .. } | Block::Attachment { .. } | Block::Encrypted { .. } => None,
         }
     }
+
+    /// 附件块的元信息：`(名称, MIME, 字节数, URL)`；不是附件块返回 `None`。
+    ///
+    /// URL 是站内相对路径（`/api/attachments/<id>/<name>`）：Agent 下载时
+    /// 拼上服务端地址、带自己的 Agent 令牌即可（见 `http_media` 的下载鉴权）。
+    pub fn attachment_info(&self) -> Option<(&str, &str, u64, &str)> {
+        match self {
+            Block::Attachment {
+                name,
+                url,
+                mime,
+                size,
+            } => Some((name.as_str(), mime.as_str(), *size, url.as_str())),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -498,9 +514,41 @@ impl Message {
             .join("\n")
     }
 
+    /// 消息里的附件清单（给 Agent 的指令、工具输出与系统提示共用的一份人话描述）。
+    ///
+    /// 形如 `- 图片 photo.png（image/png，12.3 KB）：/api/attachments/att_…/photo.png`；
+    /// 没有附件返回空串。
+    pub fn attachments_summary(&self) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        for block in &self.blocks {
+            if let Some((name, mime, size, url)) = block.attachment_info() {
+                let kind = if mime.starts_with("image/") { "图片" } else { "文件" };
+                lines.push(format!(
+                    "- {kind} {name}（{mime}，{}）：{url}",
+                    format_size(size)
+                ));
+            }
+        }
+        lines.join("\n")
+    }
+
     /// 消息里 @ 到的成员 id（由服务端从文本 `@username` 解析后写入 meta）。
     pub fn mentioned_ids(&self) -> &[Id] {
         &self.meta.mentions
+    }
+}
+
+/// 字节数的可读形式（附件清单里给 Agent 看的大小）。
+fn format_size(size: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    let bytes = size as f64;
+    if bytes >= MB {
+        format!("{:.1} MB", bytes / MB)
+    } else if bytes >= KB {
+        format!("{:.1} KB", bytes / KB)
+    } else {
+        format!("{size} B")
     }
 }
 

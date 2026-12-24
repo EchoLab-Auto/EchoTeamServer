@@ -487,7 +487,18 @@ fn build_instruction(
         .member(&trigger.sender_id)
         .map(|m| display_of(&m))
         .unwrap_or_else(|| trigger.sender_id.clone());
-    let body = trigger.plain_text();
+    // 附件（图片 / 文件）属于消息内容：只给模型一串 URL 它看不出"有什么"，
+    // 所以把清单写进指令正文——名称、类型、大小与下载地址（Agent 可用自己的
+    // 令牌 GET 该地址；Core 实例还会把图片/文件本体交给模型，见模块侧）。
+    let mut body = trigger.plain_text();
+    let attachments = trigger.attachments_summary();
+    if !attachments.is_empty() {
+        if !body.trim().is_empty() {
+            body.push_str("\n\n");
+        }
+        body.push_str("附件：\n");
+        body.push_str(&attachments);
+    }
     let reason = match kind {
         TriggerKind::Mention => format!(
             "{sender_name} 在频道「{}」里 @ 了你。",
@@ -634,6 +645,87 @@ pub fn publish_event(state: &AppState, event: &str, payload: serde_json::Value) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_instruction_lists_attachments() {
+        use crate::{config::Config, hub::Hub};
+        use echoteam_domain::model::MessageState;
+        use echoteam_domain::{Store, TokenAuthority};
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            data_dir: dir.path().into(),
+            ..Default::default()
+        };
+        let auth = TokenAuthority::new(config.token_secret.clone(), config.token_ttl_secs);
+        let state = AppState::new(Store::in_memory(), Hub::new(), auth, config, None);
+        let store = &state.store;
+        let (ws, owner, general) = store.bootstrap_workspace("T", "admin", "pw").unwrap();
+        let msg = store
+            .insert_message(
+                &ws.id,
+                &general.id,
+                &owner.id,
+                vec![
+                    Block::text("@alice 看看这个"),
+                    Block::Attachment {
+                        name: "photo.png".into(),
+                        url: "/api/attachments/att_1/photo.png".into(),
+                        mime: "image/png".into(),
+                        size: 2048,
+                    },
+                    Block::Attachment {
+                        name: "报告.pdf".into(),
+                        url: "/api/attachments/att_2/report.pdf".into(),
+                        mime: "application/pdf".into(),
+                        size: 3 * 1024 * 1024,
+                    },
+                ],
+                MessageState::Final,
+                echoteam_domain::store::NewMessage::default(),
+            )
+            .unwrap();
+        let text = build_instruction(&state, &general, &msg, "Alice", TriggerKind::Mention, 0);
+        assert!(text.contains("@alice 看看这个"), "{text}");
+        assert!(
+            text.contains("- 图片 photo.png（image/png，2.0 KB）：/api/attachments/att_1/photo.png"),
+            "{text}"
+        );
+        assert!(
+            text.contains("- 文件 报告.pdf（application/pdf，3.0 MB）：/api/attachments/att_2/report.pdf"),
+            "{text}"
+        );
+        // 只有附件、没有正文：仍然要列出附件（否则指令是空的）
+        let only = store
+            .insert_message(
+                &ws.id,
+                &general.id,
+                &owner.id,
+                vec![Block::Attachment {
+                    name: "a.bin".into(),
+                    url: "/api/attachments/att_3/a.bin".into(),
+                    mime: "application/octet-stream".into(),
+                    size: 9,
+                }],
+                MessageState::Final,
+                echoteam_domain::store::NewMessage::default(),
+            )
+            .unwrap();
+        let text = build_instruction(&state, &general, &only, "Alice", TriggerKind::Mention, 0);
+        assert!(text.contains("- 文件 a.bin（application/octet-stream，9 B）"), "{text}");
+        // 没有附件的消息不出现空的「附件：」段
+        let plain = store
+            .insert_message(
+                &ws.id,
+                &general.id,
+                &owner.id,
+                vec![Block::text("hi")],
+                MessageState::Final,
+                echoteam_domain::store::NewMessage::default(),
+            )
+            .unwrap();
+        let text = build_instruction(&state, &general, &plain, "Alice", TriggerKind::Mention, 0);
+        assert!(!text.contains("附件："), "{text}");
+    }
 
     #[test]
     fn offline_subscriptions_do_not_mask_direct_requests() {

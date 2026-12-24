@@ -124,6 +124,29 @@ pub struct Authed {
     pub member: Member,
 }
 
+/// 从请求里取调用方令牌：`Authorization: Bearer …`，或 `?token=…`。
+///
+/// 为什么要认 query：下载链接走 `<a href>` / `<img src>`，浏览器没法带自定义头。
+pub fn request_token(parts: &Parts) -> Option<String> {
+    let header = parts
+        .headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let query_token = parts.uri.query().and_then(|q| {
+        q.split('&')
+            .find_map(|kv| kv.strip_prefix("token=").map(str::to_string))
+    });
+    header
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .or(query_token)
+}
+
 impl axum::extract::FromRequestParts<AppState> for Authed {
     type Rejection = ApiFailure;
 
@@ -131,24 +154,7 @@ impl axum::extract::FromRequestParts<AppState> for Authed {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let header = parts
-            .headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok());
-        // 下载链接走 <a href>，浏览器没法带自定义头，所以也接受 ?token=
-        let query_token = parts.uri.query().and_then(|q| {
-            q.split('&')
-                .find_map(|kv| kv.strip_prefix("token=").map(str::to_string))
-        });
-        let token = header
-            .and_then(|v| {
-                v.strip_prefix("Bearer ")
-                    .or_else(|| v.strip_prefix("bearer "))
-            })
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(str::to_string)
-            .or(query_token)
+        let token = request_token(parts)
             .ok_or_else(|| ApiFailure::unauthorized("缺少 Authorization: Bearer 令牌"))?;
         let claims = state
             .auth
