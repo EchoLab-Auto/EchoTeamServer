@@ -88,7 +88,7 @@ fn default_kind() -> ChannelKind {
 }
 
 // 不能依靠客户端过滤全局广播：私聊双方身份和私有群名单也属于会话数据。
-fn notify_channel(state: &AppState, channel: &Channel) {
+pub(crate) fn notify_channel(state: &AppState, channel: &Channel) {
     let targets: Vec<_> = state.hub.online_client_ids().into_iter().filter(|id| {
         state.store.member(id).is_some_and(|m| m.workspace_id == channel.workspace_id
             && !m.disabled && (channel.kind == ChannelKind::Public || channel.member_ids.contains(id)))

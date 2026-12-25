@@ -15,7 +15,7 @@ use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use echoteam_domain::id::{mint, now_millis};
 use echoteam_domain::model::{
-    AgentCapabilities, AgentProfile, AgentTool, Member, MemberKind, Role,
+    AgentCapabilities, AgentProfile, AgentTool, ChannelKind, Member, MemberKind, Role,
 };
 use echoteam_domain::protocol::{ApprovalView, ServerFrame};
 use echoteam_domain::store::{
@@ -141,6 +141,7 @@ async fn invite_member(
     state.hub.broadcast(&ServerFrame::MemberChanged {
         member: new_member.clone(),
     });
+    announce_public_channels(&state, &member.workspace_id);
 
     Ok(Json(InviteResponse {
         member: new_member,
@@ -426,11 +427,24 @@ async fn create_agent(
     state.hub.broadcast(&ServerFrame::MemberChanged {
         member: created.clone(),
     });
+    announce_public_channels(&state, &member.workspace_id);
     tracing::info!(agent = %username, "创建 Agent");
     Ok(Json(CreateAgentResponse {
         me: created,
         token,
     }))
+}
+
+/// 新成员（邀请的成员 / 新建的 Agent）被 `Store::add_member` 自动纳入工作区的
+/// **公开频道**，但客户端缓存的 `channel.member_ids` 不会自己变：不补一次
+/// `channel_changed`，右侧成员面板（按 `member_ids` 过滤）和 @ 补全都看不到
+/// 新成员，得刷新页面才出现。
+fn announce_public_channels(state: &AppState, workspace_id: &str) {
+    for channel in state.store.all_channels(workspace_id) {
+        if channel.kind == ChannelKind::Public {
+            crate::http_channels::notify_channel(state, &channel);
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1004,5 +1018,44 @@ mod tests {
         use crate::bootstrap::token_hash;
         assert_ne!(token_hash("a"), token_hash("b"));
         assert_eq!(token_hash("a").len(), 64);
+    }
+
+    /// 新建 Agent / 邀请成员会被自动纳入公开频道：必须补一次 `channel_changed`，
+    /// 否则在线客户端缓存的 `channel.member_ids` 里没有新成员——右侧成员面板
+    /// 与 @ 补全都看不到他，刷新页面才出现。
+    #[tokio::test]
+    async fn new_member_notifies_public_channels_with_updated_member_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::Config {
+            data_dir: dir.path().to_path_buf(),
+            token_secret: "test-secret".into(),
+            ..Default::default()
+        };
+        let store = echoteam_domain::Store::in_memory();
+        let (ws, owner, general) = store.bootstrap_workspace("T", "admin", "pw").unwrap();
+        let auth =
+            echoteam_domain::TokenAuthority::new(config.token_secret.clone(), config.token_ttl_secs);
+        let state = AppState::new(store, crate::hub::Hub::new(), auth, config, None);
+        let (_, _, mut rx) = state.hub.register_client(&owner.id);
+        while rx.try_recv().is_ok() {}
+
+        let agent = Member::new_agent("newbie", "Newbie", AgentProfile::new("d")).in_workspace(&ws.id);
+        state.store.add_member(&agent).unwrap();
+        announce_public_channels(&state, &ws.id);
+
+        let mut saw = false;
+        while let Ok(frame) = rx.try_recv() {
+            if let ServerFrame::ChannelChanged { channel } = frame {
+                if channel.id == general.id {
+                    assert!(
+                        channel.member_ids.contains(&agent.id),
+                        "广播的公开频道 member_ids 要带新成员：{:?}",
+                        channel.member_ids
+                    );
+                    saw = true;
+                }
+            }
+        }
+        assert!(saw, "公开频道的成员变化必须广播给在线客户端");
     }
 }
