@@ -106,7 +106,7 @@ fn urlencoding(name: &str) -> String {
 
 async fn upload(
     State(state): State<AppState>,
-    Authed { member }: Authed,
+    AttachmentAuthed { member }: AttachmentAuthed,
     Query(q): Query<UploadQuery>,
     headers: HeaderMap,
     body: Bytes,
@@ -139,6 +139,18 @@ async fn upload(
         Some(id) => Some(channel_for_read(&state, &member, id)?),
         None => None,
     };
+    // Agent 令牌也能上传（发图片 / 文件给频道），但比人类收得更紧：
+    // 必须指明归属频道，而且必须能在那个频道发言——不能给一个自己都不能
+    // 说话（或私有、只读）的频道塞附件。
+    if member.kind == echoteam_domain::model::MemberKind::Agent {
+        let Some(channel) = channel.as_ref() else {
+            return Err(ApiFailure::bad_request(
+                "Agent 上传附件必须带 channel_id（归属频道）",
+            ));
+        };
+        crate::permissions::allow_post_channel(&state, &member, channel)
+            .map_err(|denied| crate::http::denied_to_failure(403, denied))?;
+    }
 
     let filename = q
         .filename
@@ -201,17 +213,18 @@ async fn upload(
 
 // ─────────────────────────── 下载 ───────────────────────────
 
-/// 附件下载的鉴权：人类成员令牌（JWT）或 Agent 令牌（`atk_…`）。
+/// 附件端点的鉴权：人类成员令牌（JWT）或 Agent 令牌（`atk_…`）。
 ///
 /// 单独一个提取器而不是扩大 `Authed`：Agent 令牌只代表 Agent 自己，不该能调
-/// 发消息、管理成员这些人类接口；附件是 Agent 需要读的那一份 HTTP 资源
-/// （图片交给视觉模型，文件落盘读内容）。权限仍走 `serve()` 的同一套频道
-/// 可见性检查——「这个 Agent 能读这个频道」才能下这个附件。
-pub struct DownloadAuthed {
+/// 发消息、管理成员这些人类接口；附件是 Agent 需要读写的 HTTP 资源
+/// （下载：图片交给视觉模型，文件落盘读内容；上传：把图片 / 文件发给频道）。
+/// 权限仍走频道可见性 / `allow_post_channel` 的同一套检查——「这个 Agent 能读
+/// 这个频道」才能下这个附件，「能在该频道发言」才能往里传。
+pub struct AttachmentAuthed {
     pub member: echoteam_domain::model::Member,
 }
 
-impl axum::extract::FromRequestParts<AppState> for DownloadAuthed {
+impl axum::extract::FromRequestParts<AppState> for AttachmentAuthed {
     type Rejection = ApiFailure;
 
     async fn from_request_parts(
@@ -231,13 +244,13 @@ impl axum::extract::FromRequestParts<AppState> for DownloadAuthed {
         if member.disabled {
             return Err(ApiFailure::unauthorized("该账号已被停用"));
         }
-        Ok(DownloadAuthed { member })
+        Ok(AttachmentAuthed { member })
     }
 }
 
 async fn download(
     State(state): State<AppState>,
-    DownloadAuthed { member }: DownloadAuthed,
+    AttachmentAuthed { member }: AttachmentAuthed,
     Path(id): Path<String>,
 ) -> Result<Response, ApiFailure> {
     serve(&state, &member, &path_param(Path(id), "附件 id")?).await
@@ -245,7 +258,7 @@ async fn download(
 
 async fn download_named(
     State(state): State<AppState>,
-    DownloadAuthed { member }: DownloadAuthed,
+    AttachmentAuthed { member }: AttachmentAuthed,
     Path((id, _name)): Path<(String, String)>,
 ) -> Result<Response, ApiFailure> {
     serve(&state, &member, &path_param(Path(id), "附件 id")?).await
@@ -632,5 +645,95 @@ mod tests {
             .unwrap();
         let res = router().with_state(state.clone()).oneshot(forged).await.unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// Agent 令牌也能上传附件（发图片 / 文件），但必须指明归属频道且能在该
+    /// 频道发言：不写 channel_id → 400；只读频道（可读不可发）→ 403；
+    /// 公开可发言频道 → 200，附件归到 Agent 与那个频道名下。
+    #[tokio::test]
+    async fn agent_token_uploads_only_into_channels_it_can_post() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use echoteam_domain::model::{AgentProfile, ChannelKind, Member};
+        use echoteam_domain::{Store, TokenAuthority};
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::Config {
+            data_dir: dir.path().to_path_buf(),
+            token_secret: "test-secret".into(),
+            ..Default::default()
+        };
+        let store = Store::open(Some(config.document_path())).unwrap();
+        let (ws, owner, general) = store.bootstrap_workspace("T", "admin", "pw").unwrap();
+        let agent = Member::new_agent("echo", "Echo", AgentProfile::new("d")).in_workspace(&ws.id);
+        store.add_member(&agent).unwrap();
+        let (token, cred) = crate::bootstrap::mint_agent_credential(&agent.id);
+        store.set_agent_credential(&cred).unwrap();
+        // 公开可读、但只读（不能发言）：Agent 能看见，却不该往里传附件。
+        let mut readonly = store
+            .create_channel(&ws.id, "announce", ChannelKind::Public, vec![owner.id.clone()])
+            .unwrap();
+        readonly.readonly = true;
+        store.update_channel(&readonly).unwrap();
+
+        let auth = TokenAuthority::new(config.token_secret.clone(), config.token_ttl_secs);
+        let state = AppState::new(store, crate::hub::Hub::new(), auth, config, None);
+
+        let post = |uri: &str, body: &'static str| {
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "image/png")
+                .body(Body::from(body))
+                .unwrap()
+        };
+
+        let ok = router()
+            .with_state(state.clone())
+            .oneshot(post(
+                &format!(
+                    "/api/attachments?channel_id={}&filename={}",
+                    general.id,
+                    urlencoding("设计.png")
+                ),
+                "png-bytes",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(ok.into_body(), 1 << 20).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let url = payload["url"].as_str().unwrap();
+        assert!(url.starts_with("/api/attachments/att_"), "{url}");
+        assert_eq!(payload["attachment"]["filename"], "设计.png");
+        assert_eq!(payload["attachment"]["mime"], "image/png");
+        let id = payload["attachment"]["id"].as_str().unwrap();
+        let record = state.store.attachment(id).unwrap();
+        assert_eq!(record.uploader_id, agent.id);
+        assert_eq!(record.channel_id.as_deref(), Some(general.id.as_str()));
+
+        // 不写 channel_id：Agent 不能往"无归属"的位置传
+        let no_channel = router()
+            .with_state(state.clone())
+            .oneshot(post("/api/attachments?filename=a.png", "png-bytes"))
+            .await
+            .unwrap();
+        assert_eq!(no_channel.status(), StatusCode::BAD_REQUEST);
+
+        // 可读但不能发言（只读频道）：403
+        let readonly_res = router()
+            .with_state(state.clone())
+            .oneshot(post(
+                &format!(
+                    "/api/attachments?channel_id={}&filename=a.png",
+                    readonly.id
+                ),
+                "png-bytes",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(readonly_res.status(), StatusCode::FORBIDDEN);
     }
 }

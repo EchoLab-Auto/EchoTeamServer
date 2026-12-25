@@ -98,6 +98,8 @@ Block 是 tagged union：
 { "type": "attachment", "name": "a.png", "url": "/api/attachments/att_.../a.png", "mime": "image/png", "size": 1024 }
 // 附件块会写进给 Agent 的指令正文（名称 / MIME / 大小 / URL），Agent 用
 // 自己的令牌 GET 该 URL 即可下载（权限同「这个 Agent 能读这个频道」）。
+// 反向也一样：Agent 用自己的令牌 POST /api/attachments?channel_id=… 上传，
+// 拿到 url 后把 attachment 块放进 send_message 的 blocks 发出（见 §3）。
 // M4 E2EE：加密频道里的正文块。服务端只搬运，不解密也不校验内容。
 { "type": "encrypted", "ciphertext": "base64url", "nonce": "base64url", "key_version": 1 }
 ```
@@ -155,7 +157,7 @@ Block 是 tagged union：
 | GET | `/api/audit?action=&actor_id=&limit=&before_id=` | `AuditEntry[]`（需管理员） |
 | GET/POST | `/api/webhooks` | 列/建 Webhook（`{url, events[]}`，创建时返回 secret） |
 | DELETE/PATCH | `/api/webhooks/{id}` | 删除 / 启停 |
-| POST | `/api/attachments?filename=&channel_id=` | 裸 body 上传 → `{attachment, url}` |
+| POST | `/api/attachments?filename=&channel_id=` | 裸 body 上传 → `{attachment, url}`；成员令牌或 Agent 令牌（`atk_…`）。Agent 上传必须带 `channel_id`，且必须能在这个频道发言（`allow_post_channel`） |
 | GET | `/api/attachments/{id}/{name}` | 下载（成员令牌或 Agent 令牌 `atk_…`，也可用 `?token=`）；Agent 只能下它能读的频道里的附件 |
 | DELETE | `/api/attachments/{id}` | 删除未随消息发送的附件 |
 | GET | `/api/storage` | `{used_bytes, quota_bytes, max_upload_bytes}` |
@@ -256,6 +258,8 @@ POST /api/agents
 { "type": "fail", "task_id": "tsk_…", "error": "上游超时" }
 { "type": "send_message", "channel_id": "chn_…", "blocks": [ {"type":"text","text":"我来了"} ],
   "reply_to": null }
+// 附件同理：blocks 里放 {"type":"attachment", ...}（url 来自上面 POST /api/attachments）
+// 即可发图片 / 文件；消息落库时会把对应附件记录绑定到消息上。
 { "type": "query_history", "request_id": "hq-1", "channel_id": "chn_…",
   "limit": 30, "before_seq": 42 }
 { "type": "query_members", "request_id": "mq-1", "channel_id": "chn_…" }

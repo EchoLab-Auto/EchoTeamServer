@@ -400,6 +400,10 @@ fn handle_agent_frame(
                 return Err(err("empty", "消息内容为空"));
             }
             let mentions = state.store.resolve_mentions(&channel.workspace_id, &blocks);
+            // Agent 发的附件块（`Block::Attachment`）同样要绑定到消息上：
+            // 与人类消息（`dispatch::post_message`）一致，否则附件记录里
+            // 的 `message_id` 永远为空，删消息时也找不到它。
+            let att_ids = dispatch::attachment_ids(&blocks);
             let depth = match &reply_to {
                 Some(parent) => state
                     .store
@@ -431,6 +435,9 @@ fn handle_agent_frame(
                     },
                 )
                 .map_err(|e| err("store", e.to_string()))?;
+            if !att_ids.is_empty() {
+                state.store.bind_attachments(&message.id, &att_ids);
+            }
             dispatch::announce_message(state, &message);
             // Agent @ Agent：走同一套唤醒规则（深度上限在 dispatch 里把关）
             dispatch::wake_agents(state, &channel, &message);
@@ -816,6 +823,49 @@ mod tests {
         .unwrap();
         let latest = store.channel_messages(&channel_id, None, 10).0.pop().unwrap();
         assert_eq!(latest.blocks, vec![Block::text("嗨")]);
+    }
+
+    /// Agent 主动发附件（`Block::Attachment`）：附件块落库，并把附件记录绑定到
+    /// 这条消息（与人类消息同一套 `bind_attachments`）。
+    #[test]
+    fn send_message_with_attachment_binds_record_to_message() {
+        let (state, agent_id, channel_id) = task_env();
+        let store = &state.store;
+        let workspace_id = store.member(&agent_id).unwrap().workspace_id;
+        let record = echoteam_domain::store::AttachmentRecord {
+            id: "att_agent1".into(),
+            workspace_id,
+            channel_id: Some(channel_id.clone()),
+            message_id: None,
+            uploader_id: agent_id.clone(),
+            filename: "设计.png".into(),
+            mime: "image/png".into(),
+            size: 9,
+            sha256: "x".into(),
+            storage_path: "aa/att_agent1".into(),
+            created_at: 0,
+        };
+        store.insert_attachment(&record).unwrap();
+        let frame = json!({
+            "type": "send_message",
+            "channel_id": channel_id,
+            "blocks": [
+                {"type": "text", "text": "图来了"},
+                {"type": "attachment", "name": "设计.png",
+                 "url": "/api/attachments/att_agent1/%E8%AE%BE%E8%AE%A1.png",
+                 "mime": "image/png", "size": 9}
+            ]
+        });
+        handle_agent_frame(&state, &agent_id, &frame.to_string()).unwrap();
+        let latest = store.channel_messages(&channel_id, None, 10).0.pop().unwrap();
+        assert_eq!(latest.blocks.len(), 2);
+        assert!(
+            matches!(&latest.blocks[1], Block::Attachment { name, .. } if name == "设计.png"),
+            "{:?}",
+            latest.blocks
+        );
+        let bound = store.attachment("att_agent1").unwrap();
+        assert_eq!(bound.message_id.as_deref(), Some(latest.id.as_str()));
     }
 
     #[test]
