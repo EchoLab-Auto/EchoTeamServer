@@ -34,6 +34,9 @@ use crate::http::{double_option, store_failure, ApiFailure, Authed};
 use crate::permissions::Capability;
 use crate::state::AppState;
 
+/// 团队头像字符串上限（字节）：128px PNG 的 data URL 只有几 KB，这里给足余量。
+const MAX_TEAM_AVATAR_BYTES: usize = 256 * 1024;
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/teams", get(list_teams).post(create_team))
@@ -114,6 +117,9 @@ struct UpdateTeamRequest {
     name: Option<String>,
     #[serde(default)]
     description: Option<String>,
+    /// 头像。空串 = 清掉（与改成员头像的约定一致）；超长拒绝（见 `update_team`）。
+    #[serde(default)]
+    avatar: Option<String>,
     /// 换负责人。**没有**这个键 = 不改；`null` = 清空；字符串 = 设成它。
     ///
     /// 用 `Option<Option<String>>` 才能区分"没传"和"传了 null"——JSON 里
@@ -134,11 +140,20 @@ async fn update_team(
     crate::http::require(&state, &member, Capability::ManageTeams)?;
     let team = load_team(&state, &member, &id)?;
 
+    // 头像上限：客户端会把图缩到 128px 再传，正常几 KB；这个上限只防"把整张
+    // 原图 base64 塞进库里"——头像会随 `/api/teams` 发给每个客户端。
+    if let Some(avatar) = req.avatar.as_deref() {
+        if avatar.len() > MAX_TEAM_AVATAR_BYTES {
+            return Err(ApiFailure::bad_request("头像太大（请缩到 128×128 以内再传）"));
+        }
+    }
+
     let updated = state
         .store
         .update_team(TeamPatch {
             name: req.name.as_deref(),
             description: req.description.as_deref(),
+            avatar: req.avatar.as_deref(),
             lead: req.lead_id.as_ref().map(|value| value.as_deref()),
             parent: req.parent_id.as_ref().map(|value| value.as_deref()),
             ..TeamPatch::new(&team.id)
@@ -267,6 +282,7 @@ fn view_of(
         parent_id: team.parent_id.clone(),
         name: team.name.clone(),
         description: team.description.clone(),
+        avatar: team.avatar.clone(),
         position: team.position,
         lead: team
             .lead_id

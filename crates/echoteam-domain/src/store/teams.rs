@@ -41,7 +41,8 @@ pub struct MemberCount {
     pub direct: usize,
 }
 
-const TEAM_COLS: &str = "id, workspace_id, parent_id, name, description, lead_id, position, created_at";
+const TEAM_COLS: &str =
+    "id, workspace_id, parent_id, name, description, lead_id, avatar, position, created_at";
 
 fn map_team(row: &Row<'_>) -> Result<Team, StoreError> {
     Ok(Team {
@@ -51,8 +52,9 @@ fn map_team(row: &Row<'_>) -> Result<Team, StoreError> {
         name: row.get(3)?,
         description: row.get(4)?,
         lead_id: row.get(5)?,
-        position: row.get::<_, i64>(6)? as i32,
-        created_at: row.get(7)?,
+        avatar: row.get(6)?,
+        position: row.get::<_, i64>(7)? as i32,
+        created_at: row.get(8)?,
     })
 }
 
@@ -237,6 +239,14 @@ impl Store {
         if let Some(description) = patch.description {
             team.description = description.to_string();
         }
+        if let Some(avatar) = patch.avatar {
+            // 空串 / 全空白 = 清掉头像（与 `Member.avatar` 的 PATCH 约定一致）
+            team.avatar = if avatar.trim().is_empty() {
+                None
+            } else {
+                Some(avatar.to_string())
+            };
+        }
         if let Some(lead) = patch.lead {
             if let Some(lead_id) = lead {
                 let member = self
@@ -275,14 +285,15 @@ impl Store {
         }
 
         self.conn().execute(
-            "UPDATE teams SET parent_id = ?2, name = ?3, description = ?4, lead_id = ?5, position = ?6 \
-             WHERE id = ?1",
+            "UPDATE teams SET parent_id = ?2, name = ?3, description = ?4, lead_id = ?5, \
+             avatar = ?6, position = ?7 WHERE id = ?1",
             rusqlite::params![
                 team.id,
                 team.parent_id,
                 team.name,
                 team.description,
                 team.lead_id,
+                team.avatar,
                 team.position
             ],
         ).map(|_| ())?;
@@ -401,6 +412,9 @@ pub struct TeamPatch<'a> {
     pub id: &'a str,
     pub name: Option<&'a str>,
     pub description: Option<&'a str>,
+    /// 头像：`None` = 不改；`Some("")`（空白）= 清掉；其它 = 设成它。
+    /// 用空串表达"清空"与 `UpdateMeRequest.avatar` 同一约定（客户端传空串最省事）。
+    pub avatar: Option<&'a str>,
     pub lead: Option<Option<&'a str>>,
     pub parent: Option<Option<&'a str>>,
 }
@@ -411,6 +425,7 @@ impl<'a> TeamPatch<'a> {
             id,
             name: None,
             description: None,
+            avatar: None,
             lead: None,
             parent: None,
         }
@@ -646,5 +661,49 @@ mod tests {
                 ..TeamPatch::new(&team.id)
             })
             .expect("改成原名应该成功");
+    }
+
+    #[test]
+    fn 团队头像可以设置与清空() {
+        let (store, ws, _) = setup();
+        let team = store.create_team(&ws, "研发中心", None).expect("建");
+        assert!(team.avatar.is_none(), "新建默认没有头像");
+
+        let updated = store
+            .update_team(TeamPatch {
+                avatar: Some("data:image/png;base64,AAAA"),
+                ..TeamPatch::new(&team.id)
+            })
+            .expect("设头像");
+        assert_eq!(updated.avatar.as_deref(), Some("data:image/png;base64,AAAA"));
+
+        // 再读一次：落库了（不是只改了返回值）
+        let reread = store.team(&team.id).expect("再读");
+        assert_eq!(reread.avatar.as_deref(), Some("data:image/png;base64,AAAA"));
+
+        // 空串 = 清空
+        let cleared = store
+            .update_team(TeamPatch {
+                avatar: Some("   "),
+                ..TeamPatch::new(&team.id)
+            })
+            .expect("清头像");
+        assert!(cleared.avatar.is_none());
+
+        // 只改名字不会碰头像
+        let again = store
+            .update_team(TeamPatch {
+                avatar: Some("x"),
+                ..TeamPatch::new(&team.id)
+            })
+            .expect("再设");
+        assert_eq!(again.avatar.as_deref(), Some("x"));
+        let renamed = store
+            .update_team(TeamPatch {
+                name: Some("研发中心2"),
+                ..TeamPatch::new(&team.id)
+            })
+            .expect("改名");
+        assert_eq!(renamed.avatar.as_deref(), Some("x"), "改名不该清掉头像");
     }
 }

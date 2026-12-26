@@ -620,6 +620,12 @@ pub struct Team {
     /// 会在换岗时逼出一个无意义的两步操作（先加人、再付责）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_id: Option<Id>,
+    /// 头像（data URL 或图片地址）；`None` = 没有，界面用名字首字母。
+    ///
+    /// 与 `Member::avatar` 同一个约定：一个字符串，客户端存什么就是什么。
+    /// 组织（顶层那个团队）设了头像，侧栏顶部就显示它，代替首字母。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
     /// 同级排序（小的在前）。飞书后台可拖拽排序；这里先只保证顺序稳定。
     #[serde(default)]
     pub position: i32,
@@ -635,6 +641,7 @@ impl Team {
             name: name.to_string(),
             description: String::new(),
             lead_id: None,
+            avatar: None,
             position: 0,
             created_at: now_millis(),
         }

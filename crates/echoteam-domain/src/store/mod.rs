@@ -54,7 +54,7 @@ pub use teams::{MemberCount, TeamPatch};
 pub use wake::extract_mentions;
 
 /// 当前 schema 版本。加表/加列时 +1 并在 `migrate` 里补一段。
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -154,6 +154,7 @@ CREATE TABLE IF NOT EXISTS teams (
   name         TEXT NOT NULL,
   description  TEXT NOT NULL DEFAULT '',
   lead_id      TEXT,
+  avatar       TEXT,
   position     INTEGER NOT NULL DEFAULT 0,
   created_at   INTEGER NOT NULL
 );
@@ -445,6 +446,9 @@ impl Store {
         // "table channels has no column named team_id"——**建频道直接失败**。
         // 开发机上一直是新库，测不出来；只有"老库升上来"才会撞上。
         ensure_column(&conn, "channels", "team_id", "TEXT")?;
+        // 团队头像（2026-12）。老库缺这一列 → SELECT avatar 会报错、`/api/teams`
+        // 直接 500（`teams_of` 用 `.unwrap_or_default()` 吞错 → 会变成"团队列表空了"）。
+        ensure_column(&conn, "teams", "avatar", "TEXT")?;
         // 只读频道（2026-12）。同一类坑的第二个实例：漏了就是
         // `INSERT INTO channels ... readonly` 当场报错、**建频道直接失败**。
         // 默认 0 = 现状，老库升上来行为不变。

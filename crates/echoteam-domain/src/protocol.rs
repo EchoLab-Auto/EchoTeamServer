@@ -492,6 +492,9 @@ pub struct TeamView {
     pub parent_id: Option<Id>,
     pub name: String,
     pub description: String,
+    /// 头像（data URL / 图片地址）。`None` = 没有，界面用名字首字母。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
     /// 同级排序（小的在前）。
     pub position: i32,
     /// 负责人（已解析成成员档案，前端直接显示 `display_name`）。
