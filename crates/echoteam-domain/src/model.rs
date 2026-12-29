@@ -652,6 +652,66 @@ impl Team {
     }
 }
 
+// ─────────────────────────── 组织文档（文档空间） ───────────────────────────
+
+/// 一份组织文档（Markdown 正文）。
+///
+/// 归属是**团队**（组织 / 子组织）：`team_id` 指向 `teams` 的一个节点——
+/// 顶层组织是 `parent_id IS NULL` 的那条，子组织是任意子节点。
+/// 文档只属于一个团队（单值），不做多归属：和频道一样，树里每样东西只挂在
+/// 一个节点下面，看的时候才不用猜"这文档算谁的"。
+///
+/// 正文（`body`）放整段 Markdown 原文：结构化查询（搜索 / 权限）只用到
+/// `title` / `team_id` / `workspace_id`，把正文当文本存最省事，也离编辑器
+/// 的真实形状最近。上限定在 [`MAX_DOC_BODY_BYTES`]（HTTP 层把关）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamDoc {
+    pub id: Id,
+    pub workspace_id: Id,
+    pub team_id: Id,
+    pub title: String,
+    /// Markdown 原文（可以为空）。
+    #[serde(default)]
+    pub body: String,
+    /// 创建者 / 最后编辑者（成员 id）。显示名由客户端用成员表解析。
+    pub created_by: Id,
+    pub updated_by: Id,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl TeamDoc {
+    pub fn new(workspace_id: &str, team_id: &str, title: &str, body: &str, author: &str) -> Self {
+        let now = now_millis();
+        Self {
+            id: mint("doc"),
+            workspace_id: workspace_id.to_string(),
+            team_id: team_id.to_string(),
+            title: title.to_string(),
+            body: body.to_string(),
+            created_by: author.to_string(),
+            updated_by: author.to_string(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+}
+
+/// 文档空间里的一份**列表项**（不带正文）。
+///
+/// 列表接口不传 `body`：一个子组织可能攒几十份文档，每份几 KB 正文——列表
+/// 只需要标题和时间。正文由 `GET /api/docs/{id}` 单独取。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamDocSummary {
+    pub id: Id,
+    pub team_id: Id,
+    pub title: String,
+    pub created_by: Id,
+    pub updated_by: Id,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 // ─────────────────────────── 频道授权 ───────────────────────────
 
 /// 授权主体：谁能被授予频道权限。

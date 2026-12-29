@@ -314,6 +314,10 @@ impl Store {
         victims.push(team.id.clone());
 
         for victim in &victims {
+            // 文档空间跟着团队一起消失（否则会留下指向已删团队的孤儿文档）
+            self.conn()
+                .execute("DELETE FROM team_docs WHERE team_id = ?1", [victim.as_str()])
+                .map(|_| ())?;
             self.conn()
                 .execute("DELETE FROM team_members WHERE team_id = ?1", [victim.as_str()])
                 .map(|_| ())?;

@@ -79,6 +79,15 @@ Workspace ──* Member        (kind: human | agent；role: owner|admin|member|
 
 频道级：公开频道全员可读；私有/DM 必须是成员；归档频道只对管理员可见。
 
+### 组织文档（文档空间）
+
+`team_docs` 表：`id / workspace_id / team_id / title / body / created_by / updated_by / created_at / updated_at`。
+归属是**团队节点**（顶层组织 `parent_id IS NULL` 与任意子组织一视同仁）——所以「组织」和「子组织」各有
+自己的文档空间，不需要两套对象。正文是 Markdown 原文（`TEXT`），列表接口只回摘要（不带 `body`）。
+权限：读 = 同工作区成员；写（新建 / 编辑）= `Capability::EditDocs`（访客只读）；删 = 创建者或管理员。
+删除团队时连带删掉该节点（及子节点）的文档；审计动作 `doc.create` / `doc.update` / `doc.delete`。
+HTTP 在 `http_docs.rs`（`/api/teams/{id}/docs`、`/api/docs/{id}`）。
+
 **公开频道的「能看」和「是成员」是两件事**（2026-12 起）：公开频道对全工作区可读可发
 （访客只读），但 `channel_members` 是**显式名单**——创建者 + 被邀请的人 + 之后在频道里
 发言的人（发言自动入群，被 @ 的 Agent 也自动入群）。以前公开频道是「全员自动是成员」，

@@ -45,6 +45,8 @@ pub enum Capability {
     /// 发起同工作区双人单聊（与建频道同档：普通成员可以，访客不行）。
     CreateDm,
     UploadAttachment,
+    /// 写组织文档（新建 / 编辑）：普通成员可以，访客只读。
+    EditDocs,
 }
 
 /// 拒绝理由。带上人能读懂的原因，前端直接展示。
@@ -82,6 +84,7 @@ pub fn allow(member: &Member, capability: Capability) -> Allowed {
         Capability::CreateChannel => matches!(role, Role::Owner | Role::Admin | Role::Member),
         Capability::CreateDm => matches!(role, Role::Owner | Role::Admin | Role::Member),
         Capability::UploadAttachment => role != Role::Guest,
+        Capability::EditDocs => role != Role::Guest,
     };
     if ok {
         Ok(())

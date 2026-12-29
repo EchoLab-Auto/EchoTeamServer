@@ -136,6 +136,11 @@ Block 是 tagged union：
 | DELETE | `/api/channels/{id}` | 需管理员 |
 | POST | `/api/channels/{id}/members` | `{member_ids}`（私聊不能加；公开 / 私有均可） |
 | DELETE | `/api/channels/{id}/members/{member_id}` | 移除成员（自己可退；管理员可移除他人） |
+| GET | `/api/teams/{id}/docs` | 这个团队（组织 / 子组织）的文档摘要列表 `TeamDocSummary[]`（不带正文，按 `updated_at` 倒序） |
+| POST | `/api/teams/{id}/docs` | `{title, body?}` → `TeamDoc`（成员可写，访客只读；标题 ≤120 字，正文 ≤512KB） |
+| GET | `/api/docs/{id}` | `TeamDoc`（含 Markdown 正文） |
+| PATCH | `/api/docs/{id}` | `{title?, body?}` → `TeamDoc`（成员可写） |
+| DELETE | `/api/docs/{id}` | `{ok: true}`（创建者本人或管理员） |
 | GET | `/api/channels/{id}/unread` | `{channel_id, count, first_seq, read_seq}` |
 | GET | `/api/unread` | `UnreadCount[]`（可见频道的未读汇总） |
 | GET | `/api/search?q=&limit=&channel_id=` | `[{message, channel}]`（带 `channel_id` 只搜该频道；缺省搜我可见的全部频道。`q` 至少 2 字符） |

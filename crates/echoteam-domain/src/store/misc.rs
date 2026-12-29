@@ -293,6 +293,9 @@ pub mod action {
     pub const WEBHOOK_CREATE: &str = "webhook.create";
     pub const WEBHOOK_DELETE: &str = "webhook.delete";
     pub const WORKSPACE_CREATE: &str = "workspace.create";
+    pub const DOC_CREATE: &str = "doc.create";
+    pub const DOC_UPDATE: &str = "doc.update";
+    pub const DOC_DELETE: &str = "doc.delete";
 }
 
 impl Store {

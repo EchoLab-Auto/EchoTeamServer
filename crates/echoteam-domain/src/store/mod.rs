@@ -32,6 +32,7 @@ use rusqlite::Connection;
 
 mod attachments;
 mod channels;
+mod docs;
 mod e2ee;
 mod grants;
 mod members;
@@ -54,7 +55,7 @@ pub use teams::{MemberCount, TeamPatch};
 pub use wake::extract_mentions;
 
 /// 当前 schema 版本。加表/加列时 +1 并在 `migrate` 里补一段。
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -182,6 +183,23 @@ CREATE TABLE IF NOT EXISTS groups (
   created_at   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_groups_ws ON groups(workspace_id);
+
+-- ── 组织文档（文档空间）：挂在团队（组织 / 子组织）下面 ─────────
+--
+-- `team_id` 指向 `teams` 的任意节点：顶层组织与子组织一视同仁。
+-- 正文是 Markdown 原文（`body`）；列表接口不取正文（只回摘要）。
+CREATE TABLE IF NOT EXISTS team_docs (
+  id           TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  team_id      TEXT NOT NULL REFERENCES teams(id),
+  title        TEXT NOT NULL,
+  body         TEXT NOT NULL DEFAULT '',
+  created_by   TEXT NOT NULL,
+  updated_by   TEXT NOT NULL,
+  created_at   INTEGER NOT NULL,
+  updated_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_team_docs_team ON team_docs(team_id, updated_at);
 
 CREATE TABLE IF NOT EXISTS group_members (
   group_id   TEXT NOT NULL REFERENCES groups(id),
