@@ -44,11 +44,11 @@ impl Store {
             }
         }
 
-        // ③ 主动式 Agent（公开/私有频道里订阅了才响应）
+        // ③ 主动式 Agent：**默认回应所有接入的频道**（不再有按频道订阅的白名单）
         //
-        // 公开频道：候选是**工作区里所有 Agent**——公开频道对全员可见，主动式
-        // Agent 不该因为"没被拉进成员表"就听不到（以前 auto_all 让它们天然是成员）。
-        // 私有频道：仍然只看频道成员。
+        // 公开频道：候选是工作区里所有 Agent——公开频道对全员可见，主动式 Agent
+        // 不该因为"没被拉进成员表"就听不到。私有频道：只看频道成员（频道接入 =
+        // 成员表里有它）。
         if channel.kind != ChannelKind::Dm {
             let candidates: Vec<String> = if channel.kind == ChannelKind::Public {
                 self.members_of(&channel.workspace_id, true)
@@ -68,10 +68,7 @@ impl Store {
                     continue;
                 }
                 let Some(profile) = &m.agent else { continue };
-                let proactive = profile.capabilities.proactive
-                    && (profile.subscriptions.is_empty()
-                        || profile.subscriptions.contains(&channel.id));
-                if proactive {
+                if profile.capabilities.proactive {
                     out.push((m.id.clone(), false));
                 }
             }
@@ -79,27 +76,29 @@ impl Store {
         out
     }
 
-    /// 旁听者：订阅了该频道的主动式 Agent（收 `Message` 通知，不要求响应）。
+    /// 旁听者：所有主动式 Agent（收 `Message` 通知，不要求响应）。
+    ///
+    /// 与 `agents_to_wake` 同一口径：**默认回应所有接入的频道**（不再有按频道
+    /// 订阅的白名单）。公开频道 = 工作区里所有 proactive Agent；私有频道 = 频道
+    /// 成员里的 proactive Agent（「接入」= 在成员表里）。
     pub fn proactive_watchers(&self, channel: &Channel) -> Vec<Id> {
-        let mut ids: Vec<Id> = self
-            .members_of(&channel.workspace_id, true)
+        let candidates: Vec<String> = if channel.kind == ChannelKind::Public {
+            self.members_of(&channel.workspace_id, true)
+                .into_iter()
+                .filter(|m| m.kind == MemberKind::Agent)
+                .map(|m| m.id)
+                .collect()
+        } else {
+            channel.member_ids.clone()
+        };
+        candidates
             .into_iter()
-            .filter(|m| m.kind == MemberKind::Agent)
-            .filter(|m| {
-                m.agent
-                    .as_ref()
-                    .map(|p| {
-                        p.capabilities.proactive
-                            && (p.subscriptions.is_empty()
-                                || p.subscriptions.contains(&channel.id))
-                    })
+            .filter(|id| {
+                self.member(id)
+                    .and_then(|m| m.agent.as_ref().map(|p| p.capabilities.proactive))
                     .unwrap_or(false)
             })
-            .map(|m| m.id)
-            .collect();
-        // 只留频道成员（订阅了但不在频道里的收不到内容）
-        ids.retain(|id| channel.member_ids.iter().any(|m| m == id));
-        ids
+            .collect()
     }
 
     /// 按频道 id 取旁听者（server 层便利入口）。
@@ -216,22 +215,28 @@ mod tests {
     }
 
     #[test]
-    fn proactive_only_in_subscribed_channels() {
+    fn proactive_agent_responds_to_all_channels_it_can_access() {
         let (store, ws, owner, general) = seeded();
         let mut profile = AgentProfile::new("观察者");
         profile.capabilities.proactive = true;
-        profile.subscriptions = vec![general.clone()];
         let watcher = Member::new_agent("watch", "Watcher", profile).in_workspace(&ws);
         store.add_member(&watcher).unwrap();
-        // 另建一个它没订阅的私有频道
+        // 另一条**私有**频道，它不在里面 → 看不到，自然不唤醒
         let other = store
             .create_channel(&ws, "other", ChannelKind::Private, vec![owner.clone()])
             .unwrap();
         let msg = insert(&store, &ws, &other.id, &owner, "只在这里说");
         assert!(
             store.agents_to_wake(&other, &msg).is_empty(),
-            "未订阅的频道不该唤起"
+            "不在私有频道里（没接入）不该唤起"
         );
+        // 把 Agent 加进私有频道后：协议上「接入」= 在成员表里 → 也主动响应
+        store.add_channel_members(&other.id, std::slice::from_ref(&watcher.id)).unwrap();
+        let other = store.channel(&other.id).unwrap();
+        let wakes = store.agents_to_wake(&other, &msg);
+        assert_eq!(wakes.len(), 1, "接入的私有频道也要主动响应");
+        assert_eq!(wakes[0].0, watcher.id);
+        // 公开频道：不用被拉进成员表，proactive 就响应
         let msg2 = insert(&store, &ws, &general, &owner, "随便聊聊");
         let ch = store.channel(&general).unwrap();
         let wakes = store.agents_to_wake(&ch, &msg2);
@@ -267,19 +272,24 @@ mod tests {
     }
 
     #[test]
-    fn watchers_are_limited_to_channel_members() {
-        let (store, ws, owner, general) = seeded();
-        let mut profile = AgentProfile::new("订阅但不在频道");
+    fn private_channel_watchers_are_limited_to_members() {
+        let (store, ws, owner, _general) = seeded();
+        let mut profile = AgentProfile::new("旁听者");
         profile.capabilities.proactive = true;
-        profile.subscriptions = vec![general.clone()];
         let agent = Member::new_agent("ghost", "Ghost", profile).in_workspace(&ws);
         store.add_member(&agent).unwrap();
-        // 把 Agent 移出频道
-        store.remove_channel_member(&general, &agent.id).unwrap();
+        // 私有频道：不在成员表里 → 不是旁听者
+        let secret = store
+            .create_channel(&ws, "secret", ChannelKind::Private, vec![owner.clone()])
+            .unwrap();
         assert!(
-            store.read_proactive_watchers(&general).is_empty(),
-            "不在频道里的旁听者不该收到内容"
+            store.read_proactive_watchers(&secret.id).is_empty(),
+            "私有频道的旁听者只来自频道成员"
         );
-        let _ = owner;
+        // 把它接进去 → 成为旁听者
+        store.add_channel_members(&secret.id, std::slice::from_ref(&agent.id)).unwrap();
+        assert_eq!(store.read_proactive_watchers(&secret.id), vec![agent.id.clone()]);
+        // 公开频道：工作区里所有 proactive Agent 都是旁听者（默认回应所有接入的频道）
+        assert_eq!(store.read_proactive_watchers(&_general), vec![agent.id]);
     }
 }

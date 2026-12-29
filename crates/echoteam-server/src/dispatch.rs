@@ -255,7 +255,8 @@ impl WorkspacePayload for Message {
 /// 规则（与 `Store::agents_to_wake` 配套）：
 /// - 文本里 `@username` 命中 → `Mention`（无论 Agent 是否 proactive）；
 /// - 单聊 → `Dm`；
-/// - `proactive` 且（无订阅限制或订阅了该频道）→ `Proactive`。
+/// - `proactive` → `Proactive`（默认回应所有接入的频道；接入 = 公开频道全员可见 /
+///   私有频道在成员表里）。
 ///
 /// 后台订阅无法唤醒时静默跳过；只有明确请求才回报离线或不可达。
 /// 消息在此之前已经落库。
@@ -539,7 +540,7 @@ fn build_instruction(
             channel.name
         ),
         TriggerKind::Dm => format!("{sender_name} 在单聊里给你发了一条消息。"),
-        TriggerKind::Proactive => format!("频道「{}」有新消息（你订阅了这个频道）。", channel.name),
+        TriggerKind::Proactive => format!("频道「{}」有新消息。", channel.name),
         TriggerKind::Manual => format!(
             "{sender_name} 手动请你处理频道「{}」的消息。",
             channel.name
@@ -569,7 +570,7 @@ fn display_of(member: &Member) -> String {
 
 // ─────────────────────────── 主动式旁听 ───────────────────────────
 
-/// 给订阅了该频道的主动式 Agent 推一份 `Message` 通知。
+/// 给该频道里所有主动式 Agent 推一份 `Message` 通知（默认回应所有接入的频道）。
 ///
 /// 与 `Task` 的区别：`Task` 要求响应，`Message` 只让旁听者维持完整上下文。
 fn notify_proactive_agents(state: &AppState, message: &Message) {

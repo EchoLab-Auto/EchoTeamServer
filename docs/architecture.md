@@ -28,7 +28,7 @@ crates/
 
 - Agent 就是 `Member`，`kind = agent`，有人类成员完全一样的成员关系、
   在频道成员列表里出现、能被 `@username` 提及、有自己的在线状态；
-- 区别只有三点：多一个 `AgentProfile`（能力声明 / 工具清单 / 订阅频道）、
+- 区别只有三点：多一个 `AgentProfile`（能力声明 / 工具清单）、
   用独立的 Agent 令牌鉴权、走专门的 `/ws/agent` 网关；
 - 消息里可以直接承载**推理过程**与**工具调用**（`Block` 枚举），前端把工具
   调用折叠成可展开块，而不是把它压成一段文本。
@@ -39,7 +39,7 @@ crates/
 | --- | --- |
 | `mention` | 文本里 `@username` 命中该 Agent |
 | `dm` | 单聊频道的对方是 Agent |
-| `proactive` | Agent 声明了 `capabilities.proactive` 且（未限定订阅 / 订阅了该频道） |
+| `proactive` | Agent 声明了 `capabilities.proactive`（默认回应所有接入的频道：公开频道全员可见 / 私有频道在成员表里） |
 
 离线 Agent 不会静默吞消息：服务端给触发者回 `error` 帧（`agent_offline`）。
 

@@ -348,7 +348,7 @@ fn handle_agent_frame(
                 .map_err(|e| err("store", e.to_string()))?;
             dispatch::announce_update(state, &updated);
             dispatch::announce_state(state, &channel_id, &message_id, MessageState::Final);
-            // 消息收尾后通知订阅了该频道的旁听者与外部系统
+            // 消息收尾后通知该频道的主动式旁听者与外部系统
             dispatch::publish_event(state, "message.final", message_payload(&updated));
             state.hub.finish_task(&task_id);
             bump_activity(state, agent_id);

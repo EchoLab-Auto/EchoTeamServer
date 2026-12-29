@@ -367,8 +367,6 @@ struct CreateAgentRequest {
     capabilities: Option<AgentCapabilities>,
     #[serde(default)]
     tools: Option<Vec<AgentTool>>,
-    #[serde(default)]
-    subscriptions: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -405,7 +403,6 @@ async fn create_agent(
         model: req.model,
         capabilities: req.capabilities.unwrap_or_default(),
         tools: req.tools.unwrap_or_default(),
-        subscriptions: req.subscriptions.unwrap_or_default(),
     };
     let display = req.display_name.unwrap_or_else(|| username.clone());
     let agent = Member::new_agent(&username, &display, profile).in_workspace(&member.workspace_id);
@@ -457,8 +454,6 @@ struct UpdateAgentRequest {
     capabilities: Option<AgentCapabilities>,
     #[serde(default)]
     tools: Option<Vec<AgentTool>>,
-    #[serde(default)]
-    subscriptions: Option<Vec<String>>,
 }
 
 async fn update_agent(
@@ -497,9 +492,6 @@ async fn update_agent(
     }
     if let Some(tools) = req.tools {
         profile.tools = tools;
-    }
-    if let Some(subs) = req.subscriptions {
-        profile.subscriptions = subs;
     }
     state.store.update_member(&target)?;
     let fresh = state

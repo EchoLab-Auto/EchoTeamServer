@@ -174,9 +174,6 @@ pub struct AgentProfile {
     pub capabilities: AgentCapabilities,
     #[serde(default)]
     pub tools: Vec<AgentTool>,
-    /// 主动式 Agent 订阅的频道（非 `proactive` 的 Agent 靠 @ 唤起，无需订阅）。
-    #[serde(default)]
-    pub subscriptions: Vec<Id>,
 }
 
 impl Default for AgentProfile {
@@ -192,7 +189,6 @@ impl AgentProfile {
             model: None,
             capabilities: AgentCapabilities::default(),
             tools: Vec::new(),
-            subscriptions: Vec::new(),
         }
     }
 }

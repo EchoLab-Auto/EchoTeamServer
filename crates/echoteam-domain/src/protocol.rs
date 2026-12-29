@@ -408,7 +408,7 @@ pub enum AgentOutbound {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         decided_by: Option<String>,
     },
-    /// 订阅频道里的新消息（仅 `proactive` Agent 会收到）。
+    /// 频道里的新消息（仅 `proactive` Agent 会收到）。
     Message { message: Message },
     /// `QueryHistory` 的结果。
     ///
@@ -474,7 +474,7 @@ pub enum TriggerKind {
     Mention,
     /// 单聊。
     Dm,
-    /// 主动式 Agent 的频道订阅。
+    /// 主动式 Agent（proactive）：对所有接入的频道都响应。
     Proactive,
     /// 人工从 UI 手动唤起（"让这个 Agent 处理"）。
     Manual,

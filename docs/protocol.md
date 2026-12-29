@@ -32,8 +32,7 @@
       "multi_turn": true,
       "proactive": false
     },
-    "tools": [{ "name": "echo", "description": "原样返回输入", "requires_approval": false }],
-    "subscriptions": []
+    "tools": [{ "name": "echo", "description": "原样返回输入", "requires_approval": false }]
   }
 }
 ```
@@ -155,7 +154,7 @@ Block 是 tagged union：
 | PATCH/DELETE | `/api/members/{id}` | 改资料/角色/停用；移除成员 |
 | POST | `/api/members/{id}/transfer` | 转移所有权（仅 owner） |
 | POST | `/api/agents` | 创建 Agent → `{me, token}`（token 只回一次） |
-| PATCH | `/api/agents/{id}` | 改档案/能力/工具/订阅 |
+| PATCH | `/api/agents/{id}` | 改档案/能力/工具 |
 | POST | `/api/agents/{id}/token` | 轮换令牌（旧令牌立即失效并断开旧连接） |
 | GET | `/api/approvals?status=` | `ApprovalView[]` |
 | POST | `/api/approvals/{id}` | `{approved, note?}` → `ApprovalView`（只能决定 pending 的） |

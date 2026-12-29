@@ -485,6 +485,10 @@ impl Store {
         // QQ 式的输入输出口：这些内部过程块不属于消息内容，启动时顺手清掉（幂等，
         // 正常库一条都扫不到）。
         strip_internal_blocks(&conn)?;
+        // 2026-12：Agent 不再按频道订阅（proactive 默认回应所有接入的频道）。老库里
+        // `agent_profile` 的 JSON 还带着 `subscriptions` 键——读取时 serde 会忽略，
+        // 但它已经是死字段，启动时顺手从 JSON 里摘掉（幂等）。
+        strip_agent_subscriptions(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             path,
@@ -626,6 +630,40 @@ fn prune_public_channel_members(conn: &Connection) -> Result<(), StoreError> {
                                AND mb.role IN ('owner', 'admin'))",
         [],
     )?;
+    Ok(())
+}
+
+/// 一次性清理：把老 `agent_profile` JSON 里的死字段 `subscriptions` 摘掉（幂等）。
+///
+/// 该字段 2026-12 已从 `AgentProfile` 删除（proactive 默认回应所有接入的频道）。
+/// serde 读的时候会忽略未知键，但留在库里就是一份过期的数据——顺手清掉。
+fn strip_agent_subscriptions(conn: &Connection) -> Result<(), StoreError> {
+    let rows: Vec<(String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, agent_profile FROM members \
+              WHERE agent_profile IS NOT NULL \
+                AND json_valid(agent_profile) \
+                AND json_extract(agent_profile, '$.subscriptions') IS NOT NULL",
+        )?;
+        let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        mapped.collect::<Result<Vec<_>, _>>()?
+    };
+    for (id, raw) in rows {
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(object) = value.as_object_mut() else {
+            continue;
+        };
+        if object.remove("subscriptions").is_none() {
+            continue;
+        }
+        let json = serde_json::to_string(&value).unwrap_or_else(|_| raw.clone());
+        conn.execute(
+            "UPDATE members SET agent_profile = ?2 WHERE id = ?1",
+            rusqlite::params![id, json],
+        )?;
+    }
     Ok(())
 }
 

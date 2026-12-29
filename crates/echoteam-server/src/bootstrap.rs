@@ -142,7 +142,6 @@ fn demo_profile() -> AgentProfile {
                 requires_approval: true,
             },
         ],
-        subscriptions: vec![],
     }
 }
 
