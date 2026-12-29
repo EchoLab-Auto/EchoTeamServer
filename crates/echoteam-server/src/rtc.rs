@@ -25,7 +25,7 @@
 use std::sync::RwLock;
 
 use echoteam_domain::id::{mint, now_millis};
-use echoteam_domain::model::Channel;
+use echoteam_domain::model::{Channel, ChannelKind};
 use echoteam_domain::protocol::{CallView, ServerFrame};
 use echoteam_domain::store::CallRecord;
 
@@ -71,7 +71,7 @@ fn view(record: &CallRecord) -> CallView {
 
 /// 广播通话状态给频道成员。
 fn broadcast_state(state: &AppState, record: &CallRecord) {
-    let members = state.store.channel_member_ids(&record.channel_id);
+    let members = crate::dispatch::channel_members(state, &record.channel_id);
     state
         .hub
         .send_to_members(&members, &ServerFrame::CallState { call: view(record) });
@@ -200,7 +200,9 @@ pub fn end(state: &AppState, member_id: &str, call_id: &str) -> Result<CallRecor
         .channel(&record.channel_id)
         .ok_or_else(|| "频道不存在".to_string())?;
     let is_member = channel.member_ids.iter().any(|m| m == member_id);
-    if !is_member && record.initiator_id != member_id && !member.role.is_manager() {
+    let can_read_public = channel.kind == ChannelKind::Public;
+    if !is_member && !can_read_public && record.initiator_id != member_id && !member.role.is_manager()
+    {
         return Err("无权结束该通话".to_string());
     }
 

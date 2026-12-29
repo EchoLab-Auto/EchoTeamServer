@@ -207,10 +207,23 @@ pub fn announce_state(
 }
 
 /// 频道的成员 id 列表（广播目标）。
+///
+/// 公开频道：广播给**整个工作区**（谁能读这个频道——`check_read` 对 public 放行——
+/// 实时消息也得都能收到；以前靠「全员都是成员」天然做到，现在成员表是显式名单，
+/// 所以这里显式按可见性取广播目标）。私有 / 单聊：只给显式成员。
 pub fn channel_members(state: &AppState, channel_id: &str) -> Vec<Id> {
-    state
-        .store
-        .channel_member_ids(channel_id)
+    if let Some(channel) = state.store.channel(channel_id) {
+        if channel.kind == ChannelKind::Public {
+            return state
+                .store
+                .members_of(&channel.workspace_id, true)
+                .into_iter()
+                .filter(|member| !member.disabled)
+                .map(|member| member.id)
+                .collect();
+        }
+    }
+    state.store.channel_member_ids(channel_id)
 }
 
 /// 一条消息给 Webhook 的载荷（不带密文解不开的内容说明）。
@@ -255,8 +268,17 @@ pub fn wake_agents(state: &AppState, channel: &Channel, trigger: &Message) {
     let is_dm = channel.kind == ChannelKind::Dm;
 
     for (agent_id, mentioned) in targets {
-        if agent_id == trigger.sender_id || !channel.member_ids.contains(&agent_id) {
-            continue; // 不向会话外的 Agent 转交消息和历史
+        // 不向会话外的 Agent 转交消息和历史。公开频道对全员可见，Agent 不必先被
+        // 拉进成员表（`agents_to_wake` 对公开频道已经放开了候选范围）；被 @ 的
+        // 那个 Agent 顺手加入频道成员——成员表是显式名单，「被点名」= 真的在这个频道里。
+        let is_member = channel.member_ids.contains(&agent_id);
+        if agent_id == trigger.sender_id || (channel.kind != ChannelKind::Public && !is_member) {
+            continue;
+        }
+        if channel.kind == ChannelKind::Public && mentioned && !is_member {
+            let _ = state
+                .store
+                .add_channel_members(&channel.id, std::slice::from_ref(&agent_id));
         }
         let kind = if mentioned {
             TriggerKind::Mention
@@ -350,6 +372,18 @@ pub fn commit_message(
     reply_to: Option<String>,
     client_msg_id: Option<String>,
 ) -> Result<Message, echoteam_domain::store::StoreError> {
+    // 公开频道：发言即加入频道成员（成员表是显式名单——谁在频道里说过话，谁就在
+    // 成员里；没说过话但能看的人不算成员）。私有/单聊本来就必须是成员，不用管。
+    if channel.kind == ChannelKind::Public
+        && !channel.member_ids.iter().any(|id| id == &member.id)
+    {
+        let _ = state
+            .store
+            .add_channel_members(&channel.id, std::slice::from_ref(&member.id));
+        if let Some(fresh) = state.store.channel(&channel.id) {
+            crate::http_channels::notify_channel(state, &fresh);
+        }
+    }
     let mentions = state.store.resolve_mentions(&member.workspace_id, blocks);
     // 深度：回复某条 Agent 消息时继承其深度 + 1
     let depth = match &reply_to {

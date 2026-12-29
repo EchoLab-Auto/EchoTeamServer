@@ -21,7 +21,7 @@ use std::time::Duration;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
-use echoteam_domain::model::{Block, MessageMeta, MessageState, Presence};
+use echoteam_domain::model::{Block, ChannelKind, MessageMeta, MessageState, Presence};
 use echoteam_domain::protocol::{AgentInbound, AgentOutbound};
 use echoteam_domain::store::{ApprovalRecord, ApprovalStatus};
 use futures_util::{SinkExt, StreamExt};
@@ -455,7 +455,11 @@ fn handle_agent_frame(
                 .store
                 .channel(&channel_id)
                 .ok_or_else(|| err("not_found", "频道不存在"))?;
-            if !channel.member_ids.iter().any(|m| m.as_str() == agent_id) {
+            // 公开频道对全员可见（Agent 不必在成员表里）；私有 / 单聊仍必须
+            // 是成员——不然知道 id 就能读别人的私聊。
+            if channel.kind != ChannelKind::Public
+                && !channel.member_ids.iter().any(|m| m.as_str() == agent_id)
+            {
                 return Err(err("forbidden", "该 Agent 不是这个频道的成员"));
             }
             if channel.encrypted {
@@ -493,7 +497,9 @@ fn handle_agent_frame(
                         .store
                         .channel(id)
                         .ok_or_else(|| err("not_found", "频道不存在"))?;
-                    if !channel.member_ids.iter().any(|m| m.as_str() == agent_id) {
+                    if channel.kind != ChannelKind::Public
+                        && !channel.member_ids.iter().any(|m| m.as_str() == agent_id)
+                    {
                         return Err(err("forbidden", "该 Agent 不是这个频道的成员"));
                     }
                     channel
@@ -514,7 +520,7 @@ fn handle_agent_frame(
             Ok(())
         }
         AgentInbound::Typing { channel_id } => {
-            let members = state.store.channel_member_ids(&channel_id);
+            let members = crate::dispatch::channel_members(state, &channel_id);
             let targets: Vec<String> = members.into_iter().filter(|m| m != agent_id).collect();
             state.hub.send_to_members(
                 &targets,
@@ -650,7 +656,7 @@ fn request_approval(
 
     // 广播审批卡片给频道成员
     let frame = crate::http_admin::approval_frame(state, &record);
-    let members = state.store.channel_member_ids(&channel_id);
+    let members = crate::dispatch::channel_members(state, &channel_id);
     state.hub.send_to_members(&members, &frame);
     // 让 Agent 在工具块上看到"等待审批"
 

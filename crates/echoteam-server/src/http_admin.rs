@@ -659,7 +659,8 @@ async fn decide_approval(
 
     let view = approval_view(&state, &decided);
     // 广播给频道，让所有端的审批卡片同步状态
-    let members = state.store.channel_member_ids(&record.channel_id);
+    // 广播目标按可见性取（公开频道 = 全工作区）——与消息广播同一份口径。
+    let members = crate::dispatch::channel_members(&state, &record.channel_id);
     state
         .hub
         .send_to_members(&members, &ServerFrame::ApprovalDecided {
@@ -1020,11 +1021,11 @@ mod tests {
         assert_eq!(token_hash("a").len(), 64);
     }
 
-    /// 新建 Agent / 邀请成员会被自动纳入公开频道：必须补一次 `channel_changed`，
-    /// 否则在线客户端缓存的 `channel.member_ids` 里没有新成员——右侧成员面板
-    /// 与 @ 补全都看不到他，刷新页面才出现。
+    /// 新建 Agent / 邀请成员**不再**自动进公开频道成员表（公开频道成员是显式名单：
+    /// 创建者 / 被邀请 / 发过言的人）。广播仍要补一次 `channel_changed`——在线客户端
+    /// 缓存的频道表要刷新（新的成员索引、可见频道列表）。
     #[tokio::test]
-    async fn new_member_notifies_public_channels_with_updated_member_ids() {
+    async fn new_member_broadcasts_public_channels_without_joining_them() {
         let dir = tempfile::tempdir().unwrap();
         let config = crate::config::Config {
             data_dir: dir.path().to_path_buf(),
@@ -1048,14 +1049,14 @@ mod tests {
             if let ServerFrame::ChannelChanged { channel } = frame {
                 if channel.id == general.id {
                     assert!(
-                        channel.member_ids.contains(&agent.id),
-                        "广播的公开频道 member_ids 要带新成员：{:?}",
+                        !channel.member_ids.contains(&agent.id),
+                        "新成员不该被自动塞进公开频道成员表：{:?}",
                         channel.member_ids
                     );
                     saw = true;
                 }
             }
         }
-        assert!(saw, "公开频道的成员变化必须广播给在线客户端");
+        assert!(saw, "公开频道的变化必须广播给在线客户端");
     }
 }

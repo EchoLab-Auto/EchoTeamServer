@@ -274,6 +274,12 @@ impl Store {
         if channel.readonly && !member.role.is_manager() {
             return Err(Denial::new("readonly", "该频道是只读的"));
         }
+        // 公开频道：任何工作区成员都能发言（访客在上面已经挡掉了）。
+        // 「发言」会自动把发言者加入频道成员（见 dispatch::commit_message）——
+        // 成员表是显式名单，不再等于「全工作区」。
+        if channel.kind == ChannelKind::Public {
+            return Ok(());
+        }
         if member.role.is_manager() || channel.member_ids.iter().any(|id| id == &member.id) {
             return Ok(());
         }

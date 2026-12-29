@@ -222,11 +222,15 @@ impl Store {
                 return Err(StoreError::Conflict(format!("频道名 {name} 已存在")));
             }
         }
+        // 公开频道也不再「自动把全员塞进成员表」：**可见性**由 kind=public 决定
+        // （`check_read` 对 public 直接放行），**成员**是显式名单——创建者 + 被邀请
+        // 的人 + 之后在频道里发过言的人（`commit_message` 自动加入）。
+        // 以前 auto_all 让公开频道成员 = 全工作区，成员面板/成员数永远显示整个组织，
+        // 分不出「谁真的在这个频道里」。
         let mut channel = Channel::new(name, kind, member_ids.clone());
         channel.workspace_id = workspace_id.to_string();
-        let auto_all = kind == ChannelKind::Public;
         self.tx(|tx| {
-            insert_channel_rows(tx, &channel, &member_ids, workspace_id, auto_all)
+            insert_channel_rows(tx, &channel, &member_ids)
         })?;
         channel.member_ids = self.channel_member_ids(&channel.id);
         Ok(channel)
@@ -413,7 +417,7 @@ impl Store {
                 Channel::new(name, ChannelKind::Dm, vec![a.to_string(), b.to_string()]);
             channel.workspace_id = workspace_id.to_string();
             let members = channel.member_ids.clone();
-            insert_channel_rows(tx, &channel, &members, workspace_id, false)?;
+            insert_channel_rows(tx, &channel, &members)?;
             Ok((channel.id, true))
         })?;
         let channel = self
@@ -429,8 +433,6 @@ fn insert_channel_rows(
     tx: &rusqlite::Transaction<'_>,
     channel: &Channel,
     member_ids: &[String],
-    workspace_id: &str,
-    auto_all: bool,
 ) -> Result<(), StoreError> {
     tx.execute(
         "INSERT INTO channels (id, workspace_id, name, topic, kind, encrypted, pinned, \
@@ -458,13 +460,6 @@ fn insert_channel_rows(
             "INSERT OR IGNORE INTO channel_members (channel_id, member_id, joined_at) \
              VALUES (?1, ?2, ?3)",
             rusqlite::params![channel.id, member_id, now],
-        )?;
-    }
-    if auto_all {
-        tx.execute(
-            "INSERT OR IGNORE INTO channel_members (channel_id, member_id, joined_at) \
-             SELECT ?1, id, ?2 FROM members WHERE workspace_id = ?3",
-            rusqlite::params![channel.id, now, workspace_id],
         )?;
     }
     Ok(())

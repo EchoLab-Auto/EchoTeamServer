@@ -129,16 +129,16 @@ Block 是 tagged union：
 | GET | `/api/agents` | `[{member, online, active_tasks}]` |
 | POST | `/api/agents` | 仅工作区所有者；返回一次性明文 `token` |
 | GET | `/api/channels` | 我可见的 `Channel[]` |
-| POST | `/api/channels` | `{name, topic?, kind?, member_ids?}` |
+| POST | `/api/channels` | `{name, topic?, kind?, member_ids?, team_id?}`（`team_id` 建的时候就带上归属子组织，一次校验落库） |
 | GET | `/api/channels/{id}/messages?before_seq=&limit=` | `{channel_id, messages, has_more}`（升序；拉取即标记已读） |
 | POST | `/api/channels/{id}/messages` | `{blocks?, text?, reply_to?, client_msg_id?}` → `Message` |
 | PATCH | `/api/channels/{id}` | `{name?, topic?, pinned?, archived?}`（改名/归档需管理员） |
 | DELETE | `/api/channels/{id}` | 需管理员 |
-| POST | `/api/channels/{id}/members` | `{member_ids}` |
-| DELETE | `/api/channels/{id}/members/{member_id}` | 移除成员（公开频道只能退自己） |
+| POST | `/api/channels/{id}/members` | `{member_ids}`（私聊不能加；公开 / 私有均可） |
+| DELETE | `/api/channels/{id}/members/{member_id}` | 移除成员（自己可退；管理员可移除他人） |
 | GET | `/api/channels/{id}/unread` | `{channel_id, count, first_seq, read_seq}` |
 | GET | `/api/unread` | `UnreadCount[]`（可见频道的未读汇总） |
-| GET | `/api/search?q=&limit=&channel_id=` | `[{message, channel}]`（只在可见频道内搜，`q` 至少 2 字符） |
+| GET | `/api/search?q=&limit=&channel_id=` | `[{message, channel}]`（带 `channel_id` 只搜该频道；缺省搜我可见的全部频道。`q` 至少 2 字符） |
 | PATCH | `/api/messages/{id}` | `{blocks}` → `Message`（只能编辑自己的、已完成的消息） |
 | DELETE | `/api/messages/{id}` | 撤回（软删：正文清空、`seq` 保留、`state=deleted`） |
 | GET | `/api/messages/{id}/replies` | `Message[]`（线程回复） |

@@ -22,7 +22,7 @@ use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use echoteam_domain::model::{MessageState, Presence};
+use echoteam_domain::model::{ChannelKind, MessageState, Presence};
 use echoteam_domain::protocol::{ClientFrame, ServerFrame};
 use futures_util::{SinkExt, StreamExt};
 
@@ -413,7 +413,7 @@ async fn handle_client_frame(
         }
         ClientFrame::Cancel { message_id } => cancel_streaming(state, &member, &message_id),
         ClientFrame::Typing { channel_id } => {
-            let members = state.store.channel_member_ids(&channel_id);
+            let members = crate::dispatch::channel_members(state, &channel_id);
             // 不回给自己：本端的输入状态已经在本地
             let targets: Vec<String> = members.into_iter().filter(|m| m != member_id).collect();
             state.hub.send_to_members(
@@ -482,6 +482,7 @@ fn cancel_streaming(
         .ok_or_else(|| err("not_found", "频道不存在"))?;
     let allowed = message.sender_id == member.id
         || member.role.is_manager()
+        || channel.kind == ChannelKind::Public
         || channel.member_ids.iter().any(|m| m == &member.id);
     if !allowed {
         return Err(err("forbidden", "无权取消该消息"));

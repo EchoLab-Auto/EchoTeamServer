@@ -515,8 +515,8 @@ async fn remove_grant(
 /// 这不是同步机制：只在用户点的时候跑一次，之后两边各自演化。也没有反向操作
 /// （按团队清理频道成员）——"顺手帮你删人"是权限事故的高发形式。
 ///
-/// 只对私有频道有意义：公开频道本来就全员可见，加成员等于什么都不做。所以
-/// 这种情况直接报错而不是静默成功——让调用方知道自己的动作没意义。
+/// 公开频道同样适用：成员是显式名单（不再等于全工作区），所以「把子组织成员
+/// 加进来」对公开频道也有意义。
 async fn sync_team(
     State(state): State<AppState>,
     Authed { member }: Authed,
@@ -527,11 +527,6 @@ async fn sync_team(
 
     if !member.role.is_manager() && !channel.member_ids.contains(&member.id) {
         return Err(ApiFailure::forbidden("只有频道成员可以拉人"));
-    }
-    if channel.kind == ChannelKind::Public {
-        return Err(ApiFailure::bad_request(
-            "公开频道对全员可见，无需按团队同步成员",
-        ));
     }
     if channel.kind == ChannelKind::Dm {
         return Err(ApiFailure::bad_request("单聊不能按团队同步成员"));
@@ -577,10 +572,8 @@ async fn add_channel_members(
 ) -> Result<Json<Channel>, ApiFailure> {
     let id = path_param(Path(id), "频道 id")?;
     let channel = channel_for_read(&state, &member, &id)?;
-    // 公开频道人人已在其中；只有私有频道可以"拉人"（单聊固定两人，不能加人）
-    if channel.kind == ChannelKind::Public {
-        return Err(ApiFailure::bad_request("公开频道对全员可见，无需单独添加成员"));
-    }
+    // 公开频道也允许「拉人」：公开频道是全员可读，但**成员是显式名单**
+    // （谁在频道里——创建者 / 被邀请 / 发过言的人）；单聊固定两人，不能加人。
     if channel.kind == ChannelKind::Dm {
         return Err(ApiFailure::bad_request("单聊不能添加成员"));
     }
@@ -622,9 +615,6 @@ async fn remove_channel_member(
     let is_self = target == member.id;
     if !is_self && !member.role.is_manager() {
         return Err(ApiFailure::forbidden("只有管理员可以移除他人"));
-    }
-    if channel.kind == ChannelKind::Public && !is_self {
-        return Err(ApiFailure::bad_request("公开频道对全员可见，不能单独移除成员"));
     }
     state.store.remove_channel_member(&channel.id, &target)?;
     state.store.delete_channel_key(&channel.id, &target);

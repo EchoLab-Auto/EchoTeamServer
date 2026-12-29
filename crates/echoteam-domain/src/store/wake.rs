@@ -45,8 +45,21 @@ impl Store {
         }
 
         // ③ 主动式 Agent（公开/私有频道里订阅了才响应）
+        //
+        // 公开频道：候选是**工作区里所有 Agent**——公开频道对全员可见，主动式
+        // Agent 不该因为"没被拉进成员表"就听不到（以前 auto_all 让它们天然是成员）。
+        // 私有频道：仍然只看频道成员。
         if channel.kind != ChannelKind::Dm {
-            for mid in &channel.member_ids {
+            let candidates: Vec<String> = if channel.kind == ChannelKind::Public {
+                self.members_of(&channel.workspace_id, true)
+                    .into_iter()
+                    .filter(|m| m.kind == MemberKind::Agent)
+                    .map(|m| m.id)
+                    .collect()
+            } else {
+                channel.member_ids.clone()
+            };
+            for mid in &candidates {
                 let Some(m) = self.member(mid) else { continue };
                 if m.kind != MemberKind::Agent || m.id == message.sender_id {
                     continue;

@@ -168,8 +168,8 @@ impl Store {
 
     /// 插入成员。`member.workspace_id` 必须已设置。
     ///
-    /// 同时把新成员加进该工作区所有公开频道——读写两侧必须一致，否则
-    /// "频道成员列表"会撒谎（M0 的测试就在守这条）。
+    /// 不会把新成员塞进公开频道：公开频道是全员可读，但成员是显式名单
+    /// （见 `create_channel` 的说明）。
     pub fn add_member(&self, member: &Member) -> Result<Member, StoreError> {
         if member.workspace_id.is_empty() {
             return Err(StoreError::Rejected("成员缺少 workspace_id".into()));
@@ -198,13 +198,9 @@ impl Store {
                     profile,
                 ],
             )?;
-            // 公开频道自动纳入
-            let now = now_millis();
-            tx.execute(
-                "INSERT OR IGNORE INTO channel_members (channel_id, member_id, joined_at) \
-                 SELECT id, ?1, ?2 FROM channels WHERE workspace_id = ?3 AND kind = 'public'",
-                rusqlite::params![member.id, now, member.workspace_id],
-            )?;
+            // 公开频道**不再**自动纳入新成员：可见性由 kind=public 决定（谁都能读），
+            // 「成员」是显式名单（创建者 / 被邀请 / 发过言的人）。以前这里把每个新成员
+            // 塞进全部公开频道，成员面板就永远等于整个组织。
             Ok(())
         })?;
         Ok(member.clone())

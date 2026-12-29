@@ -54,7 +54,7 @@ pub use teams::{MemberCount, TeamPatch};
 pub use wake::extract_mentions;
 
 /// 当前 schema 版本。加表/加列时 +1 并在 `migrate` 里补一段。
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -454,6 +454,13 @@ impl Store {
         // 默认 0 = 现状，老库升上来行为不变。
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version < SCHEMA_VERSION {
+            // v7（2026-12）：公开频道的成员表从「全工作区」改成「显式名单」
+            // （创建者 / 被邀请 / 发过言的人）。老库里公开频道的成员是 auto_all
+            // 塞进去的整个工作区，不做一次清理的话成员面板永远还是"全组织"。
+            // 保留：发过言的人 + 所有者 / 管理员；其余删掉。只跑一次（user_version 闸门）。
+            if version < 7 {
+                prune_public_channel_members(&conn)?;
+            }
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         // 老库里可能还留着思考过程 / 工具调用块（早期协议允许落库）。EchoTeam 是
@@ -582,6 +589,28 @@ fn ensure_column(
 /// 把历史消息里的思考过程 / 工具调用块剔掉（EchoTeam 只承载聊天内容）。
 ///
 /// 只在真的存在这类块时才写库：正常库 `WHERE EXISTS` 先过滤，一条 UPDATE 都没有。
+/// 一次性数据迁移（v7）：把公开频道的成员表收敛成「显式名单」。
+///
+/// 旧模型里公开频道 = 全工作区都是成员（`create_channel` 的 auto_all + 新成员
+/// 自动纳入公开频道）。现在公开频道仍然全员可读，但成员是显式名单：保留
+/// **发过言的人** 与 **所有者 / 管理员**，其余删掉。幂等的东西不做第二次——
+/// 只看 `PRAGMA user_version < 7`。
+fn prune_public_channel_members(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute(
+        "DELETE FROM channel_members \
+          WHERE EXISTS (SELECT 1 FROM channels c \
+                         WHERE c.id = channel_members.channel_id AND c.kind = 'public') \
+            AND NOT EXISTS (SELECT 1 FROM messages m \
+                             WHERE m.channel_id = channel_members.channel_id \
+                               AND m.sender_id = channel_members.member_id) \
+            AND NOT EXISTS (SELECT 1 FROM members mb \
+                             WHERE mb.id = channel_members.member_id \
+                               AND mb.role IN ('owner', 'admin'))",
+        [],
+    )?;
+    Ok(())
+}
+
 fn strip_internal_blocks(conn: &Connection) -> Result<(), StoreError> {
     let rows: Vec<(String, String)> = {
         let mut stmt = conn.prepare(
