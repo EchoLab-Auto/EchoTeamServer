@@ -81,8 +81,12 @@ struct CreateChannelRequest {
     /// 加密频道（M4）：创建者随后用客户端生成的频道密钥上传信封。
     #[serde(default)]
     encrypted: bool,
+    /// 归属团队（可选）：建的时候直接带上，省掉「建完再 PATCH 一次」——
+    /// 那样一旦 PATCH 失败就留下一个没归属的半成品。缺省 / null / 空串 = 不归属；
+    /// 单聊忽略此字段（单聊不在组织树里）。
+    #[serde(default)]
+    team_id: Option<String>,
 }
-
 fn default_kind() -> ChannelKind {
     ChannelKind::Public
 }
@@ -182,6 +186,27 @@ async fn create_channel(
         non_empty(&req.name, "频道名")?
     };
 
+    // 归属团队：在**建频道之前**校验（必须存在且同组织）——校验失败就不该
+    // 留下一个「频道已建但请求报错」的半成品。规则与 PATCH 里那段逐字一致，
+    // 客户端只管把 team_id 一起发过来，不再需要「建完再补一次」。
+    let team_id = if req.kind == ChannelKind::Dm {
+        None
+    } else {
+        match req.team_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(id) => {
+                let team = state
+                    .store
+                    .team(id)
+                    .ok_or_else(|| ApiFailure::not_found("团队不存在"))?;
+                if team.workspace_id != member.workspace_id {
+                    return Err(ApiFailure::bad_request("团队不属于本组织"));
+                }
+                Some(id.to_string())
+            }
+        }
+    };
+
     let (mut channel, created) = if req.kind == ChannelKind::Dm {
         // 双向/并发由 store 的原子查或建兜底：只有真正新建的一方才广播+审计。
         state.store.find_or_create_dm(
@@ -207,6 +232,7 @@ async fn create_channel(
     }
     channel.topic = req.topic.trim().to_string();
     channel.encrypted = req.encrypted;
+    channel.team_id = team_id;
     state.store.update_channel(&channel)?;
     // 单聊的显示名对每个人不同（对方的名字），但存储只有一个名字；
     // 前端按 kind=dm + member_ids 自己渲染标题，name 只作为兜底。
@@ -221,6 +247,7 @@ async fn create_channel(
             "name": channel.name,
             "kind": format!("{:?}", channel.kind).to_lowercase(),
             "encrypted": channel.encrypted,
+            "team_id": channel.team_id,
         })),
     );
     Ok(Json(channel))
