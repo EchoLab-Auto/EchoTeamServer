@@ -12,16 +12,16 @@
 //! 把这五件事放在一处，是为了避免"HTTP 发的消息会唤醒 Agent、WS 发的不会"
 //! 这类分裂——M0 就踩过（HTTP 侧唤醒、WS 侧漏了深度限制）。
 
-use echoteam_domain::id::mint;
+use echoteam_domain::store::{PendingTask, StoreError};
 use echoteam_domain::model::{
-    Block, Channel, ChannelKind, Id, Member, MemberKind, Message, MessageMeta, MessageState,
+    Channel, ChannelKind, Id, Member, MemberKind, Message, MessageState,
     Presence,
 };
 use echoteam_domain::protocol::{AgentOutbound, AgentTask, ServerFrame, Trigger, TriggerKind};
 // 只被 `mark_tool_pending_approval`（`#[cfg(test)]`）用到
 #[cfg(test)]
-use echoteam_domain::model::ToolStatus;
-use echoteam_domain::store::NewMessage;
+use echoteam_domain::model::{Block, ToolStatus};
+
 
 use crate::hub::TaskState;
 use crate::state::AppState;
@@ -36,8 +36,89 @@ pub const TASK_THREAD_LIMIT: usize = 30;
 /// 再往下不让继续，因为实际使用中几乎总是失控的互相踢皮球，而成本是线性的
 /// token 消耗。真正的多 Agent 协作应该由编排器显式发起，而不是靠 @ 链。
 pub const MAX_AGENT_DEPTH: i32 = 3;
+/// 只轮询启动时的快照，等对应 Agent 重连。既不重新广播，也不重发 Webhook。
+pub fn spawn_recovery(state: AppState) -> Result<(), StoreError> {
+    let mut pending = state.store.recover_tasks()?;
+    tokio::spawn(async move {
+        while !pending.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            pending.retain(|item| match recover_one(&state, item) {
+                Ok(done) => !done,
+                Err(error) => {
+                    tracing::error!(%error, task_id = %item.task_id, "恢复派发记录失败");
+                    true
+                }
+            });
+        }
+    });
+    Ok(())
+}
+
+fn recover_one(state: &AppState, item: &PendingTask) -> Result<bool, StoreError> {
+    let store = &state.store;
+    let id = &item.agent_id;
+    let Some((channel, trigger, mentioned)) = (|| {
+        let msg = store.message(&item.trigger_message_id)?;
+        let ch = store.channel(&msg.channel_id)?;
+        let sender = store.member(&msg.sender_id)?;
+        if sender.is_agent()
+            || sender.workspace_id != ch.workspace_id
+            || store.check_post(&sender, &ch).is_err()
+            || !allowed_agent(state, &ch, id)
+            || msg.state != MessageState::Final
+            || msg.edited_at.is_some()
+            || msg.deleted_at.is_some()
+            || msg.depth >= MAX_AGENT_DEPTH
+            || ch.encrypted
+        {
+            return None;
+        }
+        let (_, mentioned) = store
+            .agents_to_wake(&ch, &msg)
+            .into_iter()
+            .find(|(agent, _)| agent == id)?;
+        Some((ch, msg, mentioned))
+    })() else {
+        store.discard_pending(&item.trigger_message_id, id)?;
+        return Ok(true);
+    };
+    if !state.hub.agent_online(id) {
+        return Ok(false);
+    }
+    wake_selected(
+        state,
+        &channel,
+        &trigger,
+        vec![(id.clone(), mentioned)],
+        true,
+    );
+    store.discard_pending(&item.trigger_message_id, id)?;
+    Ok(true)
+}
 
 // ─────────────────────────── 广播 ───────────────────────────
+
+// 不能依靠客户端过滤全局广播：私聊双方身份和私有群名单也属于会话数据。
+pub(crate) fn notify_channel(state: &AppState, channel: &Channel) {
+    let targets: Vec<_> = state
+        .hub
+        .online_client_ids()
+        .into_iter()
+        .filter(|id| {
+            state.store.member(id).is_some_and(|m| {
+                m.workspace_id == channel.workspace_id
+                    && !m.disabled
+                    && (channel.kind == ChannelKind::Public || channel.member_ids.contains(id))
+            })
+        })
+        .collect();
+    state.hub.send_to_members(
+        &targets,
+        &ServerFrame::ChannelChanged {
+            channel: channel.clone(),
+        },
+    );
+}
 
 pub fn announce_message(state: &AppState, message: &Message) {
     let members = channel_members(state, &message.channel_id);
@@ -66,7 +147,12 @@ fn push_unread_summary(state: &AppState, channel_id: &str) {
         if member.workspace_id != channel.workspace_id || state.store.check_read(&member, &channel).is_err() {
             continue;
         }
-        let counts = crate::http::unread_view(state, &member);
+        let counts = state.store.unread_summary(&member.workspace_id, &member.id)
+            .into_iter()
+            .map(|(channel_id, count, first_seq)| echoteam_domain::protocol::UnreadCount {
+                channel_id, count, first_seq,
+            })
+            .collect();
         state.hub.send_to_member(&id, &ServerFrame::UnreadSummary { counts });
     }
 }
@@ -261,8 +347,20 @@ impl WorkspacePayload for Message {
 /// 后台订阅无法唤醒时静默跳过；只有明确请求才回报离线或不可达。
 /// 消息在此之前已经落库。
 pub fn wake_agents(state: &AppState, channel: &Channel, trigger: &Message) {
-    let triggerer = trigger.sender_id.clone();
     let targets = state.store.agents_to_wake(channel, trigger);
+    wake_selected(state, channel, trigger, targets, false);
+}
+
+fn allowed_agent(state: &AppState, channel: &Channel, id: &str) -> bool {
+    state.store.member(id).is_some_and(|agent| {
+        agent.is_agent() && agent.workspace_id == channel.workspace_id
+            && (channel.kind == ChannelKind::Public || channel.member_ids.contains(&agent.id))
+            && state.store.check_post(&agent, channel).is_ok()
+    })
+}
+
+fn wake_selected(state: &AppState, channel: &Channel, trigger: &Message, targets: Vec<(Id, bool)>, durable: bool) {
+    let triggerer = trigger.sender_id.clone();
     if targets.is_empty() {
         return;
     }
@@ -273,7 +371,7 @@ pub fn wake_agents(state: &AppState, channel: &Channel, trigger: &Message) {
         // 拉进成员表（`agents_to_wake` 对公开频道已经放开了候选范围）；被 @ 的
         // 那个 Agent 顺手加入频道成员——成员表是显式名单，「被点名」= 真的在这个频道里。
         let is_member = channel.member_ids.contains(&agent_id);
-        if agent_id == trigger.sender_id || (channel.kind != ChannelKind::Public && !is_member) {
+        if agent_id == trigger.sender_id || !allowed_agent(state, channel, &agent_id) {
             continue;
         }
         if channel.kind == ChannelKind::Public && mentioned && !is_member {
@@ -349,78 +447,54 @@ pub fn wake_agents(state: &AppState, channel: &Channel, trigger: &Message) {
             continue;
         }
 
-        dispatch_task(state, channel, trigger, &agent_id, &agent_name, kind);
+        dispatch_task(state, channel, trigger, &agent_id, &agent_name, kind, durable);
     }
 }
 
-/// 人发的消息落库 + 收尾：**HTTP 与 WS 两条发送路径共用的这一份**。
-///
-/// 之所以单独提出来：这两条路径原先各抄了一遍"解析 @ → 算深度 → 插消息 →
-/// 绑附件 → 推进读游标 → 广播 → 唤醒 Agent"。两边只要有一处漏了（M0 就出现过
-/// "HTTP 唤醒、WS 不唤醒"），消息的行为就取决于客户端用哪条路发。
-///
-/// 留在调用方的都是**呈现差异**：
-/// - 内容为空 / 加密校验（HTTP 回 400，WS 回 error 帧）；
-/// - `client_msg_id` 幂等命中后的回包（HTTP 返回已有消息，WS 回 `ack` 帧）；
-/// - 审计 detail（HTTP 带 `seq`，WS 带 `via: "ws"`）。
-///
-/// 调用前 `blocks` 必须已过 `blocks_from_input`，且非空、已过 `validate_encryption`。
-pub fn commit_message(
-    state: &AppState,
-    member: &Member,
-    channel: &Channel,
-    blocks: &[Block],
-    reply_to: Option<String>,
-    client_msg_id: Option<String>,
-) -> Result<Message, echoteam_domain::store::StoreError> {
-    // 公开频道：发言即加入频道成员（成员表是显式名单——谁在频道里说过话，谁就在
-    // 成员里；没说过话但能看的人不算成员）。私有/单聊本来就必须是成员，不用管。
-    if channel.kind == ChannelKind::Public
-        && !channel.member_ids.iter().any(|id| id == &member.id)
-    {
-        let _ = state
-            .store
-            .add_channel_members(&channel.id, std::slice::from_ref(&member.id));
-        if let Some(fresh) = state.store.channel(&channel.id) {
-            crate::http_channels::notify_channel(state, &fresh);
+/// 人类消息写入前固定收件人。保留完整目标用于离线提示，仅将合格目标写入事务。
+pub(crate) struct WakePlan {
+    targets: Vec<(Id, bool)>,
+    intents: Vec<Id>,
+}
+
+impl WakePlan {
+    pub(crate) fn prepare(
+        state: &AppState,
+        channel: &Channel,
+        member: &Member,
+        mentions: &[Id],
+        depth: i32,
+    ) -> Self {
+        let targets = state.store.wake_targets(channel, &member.id, mentions);
+        // 固定原始收件人；重启时绝不因新订阅而扩大投递范围。
+        let intents: Vec<_> = targets
+            .iter()
+            .filter(|(id, mentioned)| {
+                !channel.encrypted
+                    && depth < MAX_AGENT_DEPTH
+                    && id != &member.id
+                    && allowed_agent(state, channel, id)
+                    && (*mentioned || channel.kind == ChannelKind::Dm || state.hub.agent_online(id))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        Self { targets, intents }
+    }
+
+    pub(crate) fn intents(&self) -> &[Id] {
+        &self.intents
+    }
+
+    pub(crate) fn deliver(self, state: &AppState, channel: &Channel, message: &Message) {
+        let Self { targets, intents } = self;
+        wake_selected(state, channel, message, targets, true);
+        // 离线或策略拒绝：一期语义为立即失败，并非离线排队。已认领的记录不受影响。
+        for id in intents {
+            if let Err(error) = state.store.discard_pending(&message.id, &id) {
+                tracing::error!(%error, "关闭未投递意图失败");
+            }
         }
     }
-    let mentions = state.store.resolve_mentions(&member.workspace_id, blocks);
-    // 深度：回复某条 Agent 消息时继承其深度 + 1
-    let depth = match &reply_to {
-        Some(parent) => state
-            .store
-            .message(parent)
-            .map(|m| m.depth + 1)
-            .unwrap_or(0),
-        None => 0,
-    };
-    let message = state.store.insert_message(
-        &member.workspace_id,
-        &channel.id,
-        &member.id,
-        blocks.to_vec(),
-        MessageState::Final,
-        NewMessage {
-            reply_to,
-            meta: MessageMeta {
-                client_msg_id,
-                mentions,
-                agent_run: None,
-            },
-            depth,
-        },
-    )?;
-    // 附件绑定
-    let att_ids = attachment_ids(blocks);
-    if !att_ids.is_empty() {
-        state.store.bind_attachments(&message.id, &att_ids);
-    }
-    // 自己发的话等于已读到这里
-    state.store.advance_read(&member.id, &channel.id, message.seq);
-    announce_message(state, &message);
-    wake_agents(state, channel, &message);
-    Ok(message)
 }
 
 fn dispatch_task(
@@ -430,8 +504,16 @@ fn dispatch_task(
     agent_id: &str,
     agent_name: &str,
     kind: TriggerKind,
+    durable: bool,
 ) {
-    let task_id = mint("tsk");
+    let task_id = match state.store.begin_dispatch(&trigger.id, agent_id, durable) {
+        Ok(Some(id)) => id,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::error!(%error, "持久化派发失败，禁止投递");
+            return;
+        }
+    };
     let (history, thread, turn_index) = build_context(state, channel, trigger, agent_id);
     let instruction = build_instruction(state, channel, trigger, agent_name, kind, turn_index);
     let task = AgentTask {
@@ -453,9 +535,13 @@ fn dispatch_task(
         agent_id: agent_id.to_string(),
         channel_id: channel.id.clone(),
         trigger_message_id: trigger.id.clone(),
+        notify_on_failure: (kind != TriggerKind::Proactive).then(|| trigger.sender_id.clone()),
         message_id: None,
         block_slots: Vec::new(),
     }, AgentOutbound::Task { task }) {
+        if let Err(error) = state.store.set_task_status(&task_id, "failed") {
+            tracing::error!(%error, %task_id, "记录派发失败时出错");
+        }
         // 在线检查与投递之间仍可能断线或队列溢出。
         if kind != TriggerKind::Proactive {
             state.hub.send_to_member(
@@ -493,6 +579,7 @@ fn build_context(
             if let Some(parent) = state.store.message(parent_id) {
                 chain.insert(0, parent);
             }
+            chain.retain(|m| m.channel_id == channel.id);
             chain.truncate(TASK_THREAD_LIMIT);
             chain
         }
@@ -599,36 +686,6 @@ pub fn mark_presence(state: &AppState, member_id: &str, presence: Presence) {
     }
 }
 
-/// 把纯文本转成一个 text 块（HTTP/WS 的便利路径共用）。
-pub fn blocks_from_input(blocks: Vec<Block>, text: Option<String>) -> Vec<Block> {
-    // 思考 / 工具调用是 Agent 的内部过程，不属于聊天内容：人类消息通道同样丢弃。
-    let mut blocks: Vec<Block> = blocks.into_iter().filter(|b| !b.is_internal()).collect();
-    if blocks.is_empty() {
-        if let Some(t) = text {
-            if !t.trim().is_empty() {
-                blocks.push(Block::text(t));
-            }
-        }
-    }
-    blocks
-}
-
-/// 从块里收集附件 id（`Block::Attachment` 的 `url` 里带 `att_xxx`）。
-pub fn attachment_ids(blocks: &[Block]) -> Vec<String> {
-    blocks
-        .iter()
-        .filter_map(|b| match b {
-            Block::Attachment { url, .. } => {
-                // 约定：url = `/api/attachments/<id>/<filename>`
-                url.split('/')
-                    .find(|seg| seg.starts_with("att_"))
-                    .map(str::to_string)
-            }
-            _ => None,
-        })
-        .collect()
-}
-
 /// 把工具调用块标记成"等待审批"，前端据此渲染审批按钮。
 ///
 /// 线上路径由 `approval` 帧驱动（见 `ws_agent`），这个函数只剩测试在用，
@@ -679,6 +736,53 @@ pub fn publish_event(state: &AppState, event: &str, payload: serde_json::Value) 
 
 #[cfg(test)]
 mod tests {
+    use echoteam_domain::{model::MessageMeta, store::NewMessage};
+    #[test]
+    fn recovery_waits_for_reconnect_and_rechecks_permissions() {
+        use crate::{config::Config, hub::Hub};
+        use echoteam_domain::{model::AgentProfile, Store, TokenAuthority};
+        let config = Config::default();
+        let auth = TokenAuthority::new(config.token_secret.clone(), config.token_ttl_secs);
+        let state = AppState::new(Store::in_memory(), Hub::new(), auth, config, None);
+        let store = &state.store;
+        let (ws, owner, ch) = store.bootstrap_workspace("T", "admin", "pw").unwrap();
+        let mut agent =
+            Member::new_agent("bot", "Bot", AgentProfile::new("helper")).in_workspace(&ws.id);
+        store.add_member(&agent).unwrap();
+        for _ in 0..2 {
+            store
+                .insert_with_dispatch(
+                    &ws.id,
+                    &ch.id,
+                    &owner.id,
+                    vec![Block::text("@bot")],
+                    MessageState::Final,
+                    NewMessage {
+                        meta: MessageMeta {
+                            mentions: vec![agent.id.clone()],
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    &[],
+                    std::slice::from_ref(&agent.id),
+                )
+                .unwrap();
+        }
+        let pending = store.recover_tasks().unwrap();
+        assert!(!recover_one(&state, &pending[0]).unwrap());
+        let (_, _stop, mut inbox) = state.hub.register_agent(&agent.id, Default::default());
+        assert!(recover_one(&state, &pending[0]).unwrap());
+        assert!(recover_one(&state, &pending[0]).unwrap());
+        assert!(
+            matches!(inbox.try_recv(), Ok(AgentOutbound::Task { task }) if task.task_id == pending[0].task_id)
+        );
+        agent.disabled = true;
+        store.update_member(&agent).unwrap();
+        assert!(recover_one(&state, &pending[1]).unwrap());
+        assert!(inbox.is_empty());
+        assert!(store.recover_tasks().unwrap().is_empty());
+    }
     use super::*;
 
     #[test]
@@ -799,7 +903,7 @@ mod tests {
             assert!(matches!(frames.try_recv(), Ok(ServerFrame::Error { code, .. }) if code == "agent_offline"));
             assert!(matches!(frames.try_recv(), Ok(ServerFrame::AgentActivity { .. })));
         }
-        dispatch_task(&state, &room, &plain, &watcher.id, "Watcher", TriggerKind::Proactive);
+        dispatch_task(&state, &room, &plain, &watcher.id, "Watcher", TriggerKind::Proactive, false);
         assert!(frames.is_empty());
         assert_eq!(state.hub.stats().tasks, 0);
         let (_, _stop, mut inbox) = state.hub.register_agent(&alice.id, Default::default());
@@ -845,52 +949,6 @@ mod tests {
         let public = store.create_channel(&ws, "public", ChannelKind::Public, vec![owner.id]).unwrap();
         push_unread_summary(&state, &public.id);
         assert!(!a.is_empty() && foreign.is_empty());
-    }
-
-    #[test]
-    fn blocks_from_input_prefers_explicit_blocks() {
-        let explicit = vec![Block::text("a")];
-        assert_eq!(
-            blocks_from_input(explicit.clone(), Some("b".into())),
-            explicit
-        );
-        assert_eq!(
-            blocks_from_input(vec![], Some("b".into())),
-            vec![Block::text("b")]
-        );
-        // 纯空白不算内容
-        assert!(blocks_from_input(vec![], Some("   ".into())).is_empty());
-        // 思考 / 工具块是 Agent 内部过程：人类发消息通道同样丢弃
-        let with_internal = vec![
-            Block::reasoning("想"),
-            Block::text("你好"),
-            Block::Tool {
-                call_id: "c1".into(),
-                name: "x".into(),
-                input: String::new(),
-                output: None,
-                status: ToolStatus::Running,
-                error: None,
-            },
-        ];
-        assert_eq!(
-            blocks_from_input(with_internal, None),
-            vec![Block::text("你好")]
-        );
-    }
-
-    #[test]
-    fn attachment_ids_extracted_from_url() {
-        let blocks = vec![
-            Block::text("看图"),
-            Block::Attachment {
-                name: "a.png".into(),
-                url: "/api/attachments/att_abc123/a.png".into(),
-                mime: "image/png".into(),
-                size: 10,
-            },
-        ];
-        assert_eq!(attachment_ids(&blocks), vec!["att_abc123"]);
     }
 
     #[test]

@@ -26,7 +26,9 @@
 //! 走同一段 `CREATE TABLE IF NOT EXISTS`，不会出现"某台机器缺一张表"。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Instant;
 
 use rusqlite::Connection;
 
@@ -41,6 +43,8 @@ mod messages;
 mod teams;
 mod misc;
 mod wake;
+mod tasks;
+pub use tasks::{PendingTask, TaskSummary};
 
 pub use attachments::AttachmentRecord;
 pub use e2ee::WrappedKey;
@@ -48,14 +52,14 @@ pub use misc::action;
 pub use misc::{
     ApprovalRecord, ApprovalStatus, AuditEntry, CallRecord, PushSubscriptionRecord, WebhookRecord,
 };
-pub use messages::NewMessage;
+pub use messages::{MessageWrite, NewMessage};
 pub use grants::Denial;
 pub use groups::GroupMemberCount;
 pub use teams::{MemberCount, TeamPatch};
 pub use wake::extract_mentions;
 
 /// 当前 schema 版本。加表/加列时 +1 并在 `migrate` 里补一段。
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -412,9 +416,33 @@ CREATE TABLE IF NOT EXISTS calls (
 );
 "#;
 
+#[derive(Default, serde::Serialize)]
+struct Performance {
+    lock_count: AtomicU64,
+    lock_wait_ns: AtomicU64,
+    tx_count: AtomicU64,
+    tx_ns: AtomicU64,
+    delta_ok: AtomicU64,
+    delta_err: AtomicU64,
+    delta_ns: AtomicU64,
+    delta_input_bytes: AtomicU64,
+    delta_json_bytes: AtomicU64,
+}
+
+/// 在事务释放后计时，覆盖提前返回时的回滚。
+struct TxTimer<'a>(&'a Performance, Instant);
+
+impl Drop for TxTimer<'_> {
+    fn drop(&mut self) {
+        self.0.tx_ns.fetch_add(self.1.elapsed().as_nanos() as u64, Relaxed);
+        self.0.tx_count.fetch_add(1, Relaxed);
+    }
+}
+
 /// 存储句柄。
 pub struct Store {
     conn: Mutex<Connection>,
+    perf: Performance,
     path: Option<PathBuf>,
 }
 
@@ -451,10 +479,11 @@ impl Store {
         // WAL：读写不互相阻塞，这是 SQLite 在服务端场景下的默认正确选择。
         // 内存库不支持 WAL（会静默失败），所以按错误吞掉即可。
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(tasks::SCHEMA)?;
         // 增量列：`CREATE TABLE IF NOT EXISTS` 不会给已有表加列，所以这里显式补。
         // 不补的话老库一升级就在 `SELECT call_id` 处报错——而调用方用 `.ok()`
         // 吞错，症状是"审批永远查不到"。
@@ -491,6 +520,7 @@ impl Store {
         strip_agent_subscriptions(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            perf: Performance::default(),
             path,
         })
     }
@@ -498,9 +528,19 @@ impl Store {
         self.path.as_deref()
     }
 
+    /// 本实例累计值，逐字段原子读取，不获取连接锁。事务耗时不含等锁，
+    /// delta 耗时含等锁；输入按所有尝试统计，JSON 仅统计提交成功的写入。
+    pub fn performance(&self) -> serde_json::Value {
+        serde_json::json!(&self.perf)
+    }
+
     /// 拿连接（锁中毒后退回内部值——一个持有者 panic 不该让服务整体不可用）。
     fn conn(&self) -> MutexGuard<'_, Connection> {
-        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+        let start = Instant::now();
+        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        self.perf.lock_wait_ns.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+        self.perf.lock_count.fetch_add(1, Relaxed);
+        guard
     }
 
     /// 在一个事务里执行；`Err` 时自动回滚。
@@ -511,8 +551,17 @@ impl Store {
         &self,
         f: impl FnOnce(&rusqlite::Transaction) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
+        self.tx_with_behavior(rusqlite::TransactionBehavior::Deferred, f)
+    }
+
+    fn tx_with_behavior<T>(
+        &self,
+        behavior: rusqlite::TransactionBehavior,
+        f: impl FnOnce(&rusqlite::Transaction) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let _timer = TxTimer(&self.perf, Instant::now());
+        let tx = conn.transaction_with_behavior(behavior)?;
         let out = f(&tx)?;
         tx.commit()?;
         Ok(out)

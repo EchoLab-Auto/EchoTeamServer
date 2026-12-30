@@ -27,6 +27,7 @@ use crate::state::AppState;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/admin/performance", get(performance))
         .route("/api/server", get(server_info))
         .route("/api/auth/login", post(login))
         .route("/api/auth/switch", post(switch_workspace))
@@ -34,12 +35,52 @@ pub fn router() -> Router<AppState> {
         .route("/api/me", get(me).patch(update_me))
         .route("/api/me/password", post(change_password))
         .route("/api/workspaces", get(list_workspaces).post(create_workspace))
+        .route("/api/channels/{id}/agent-tasks", get(list_channel_tasks))
         .merge(crate::http_channels::router())
         .merge(crate::http_media::router())
         .merge(crate::http_admin::router())
         .merge(crate::http_teams::router())
         .merge(crate::http_groups::router())
         .merge(crate::http_docs::router())
+}
+
+// 进程级而非工作区级：其他工作区的 owner 也不能读取。
+async fn performance(
+    State(state): State<AppState>,
+    Authed { member }: Authed,
+) -> Result<impl IntoResponse, ApiFailure> {
+    if state.metrics_owner.as_deref() != Some(member.id.as_str()) {
+        return Err(ApiFailure::not_found("指标未开放"));
+    }
+    require(&state, &member, Capability::ManageWorkspace)?;
+    let snapshot = serde_json::json!({
+        "executor": state.db.snapshot(),
+        "messages": state.sends.snapshot(),
+        "database": state.store.performance(),
+        "hub": state.hub.performance(),
+    });
+    Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(snapshot)))
+}
+
+#[derive(Deserialize)]
+struct TaskQuery {
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct ChannelTasks {
+    tasks: Vec<echoteam_domain::store::TaskSummary>,
+}
+
+async fn list_channel_tasks(
+    State(state): State<AppState>,
+    Authed { member }: Authed,
+    Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<TaskQuery>,
+) -> Result<Json<ChannelTasks>, ApiFailure> {
+    let channel = channel_for_read(&state, &member, &id)?;
+    let tasks = state.store.channel_tasks(&channel.id, query.limit.unwrap_or(50))?;
+    Ok(Json(ChannelTasks { tasks }))
 }
 
 // ─────────────────────────── 错误形状 ───────────────────────────
@@ -161,9 +202,9 @@ impl axum::extract::FromRequestParts<AppState> for Authed {
             .auth
             .verify(&token)
             .map_err(|e| ApiFailure::unauthorized(e.to_string()))?;
-        let member = state
-            .store
-            .member(&claims.member_id)
+        let store = state.store.clone();
+        let member = state.db.run(move || store.member(&claims.member_id)).await
+            .map_err(|e| ApiFailure::new(StatusCode::SERVICE_UNAVAILABLE, e.code(), e.message()))?
             .ok_or_else(|| ApiFailure::unauthorized("成员不存在或已被移除"))?;
         if member.disabled {
             return Err(ApiFailure::unauthorized("该账号已被停用"));

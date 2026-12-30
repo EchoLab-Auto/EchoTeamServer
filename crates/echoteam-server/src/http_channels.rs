@@ -3,7 +3,7 @@
 //! 这一组的每个 handler 都要过两道门：**工作区归属**（`ensure_workspace`）
 //! 与**频道可见性**（`allow_read_channel` / `allow_post_channel`）。M0 曾只在
 //! 列表接口过滤、单条接口漏判，导致知道 id 就能读到私有频道——这里把两道门
-//! 收进 `channel_for_read` / `channel_for_post` 两个函数，不给漏判留位置。
+//! 收进 `channel_for_read` / `channel_for_post` 和发送服务，不给漏判留位置。
 
 use axum::extract::{Path, Query, State};
 use axum::routing::{delete, get, patch, post};
@@ -15,6 +15,7 @@ use echoteam_domain::protocol::{
 use serde::{Deserialize, Serialize};
 
 use crate::dispatch;
+use crate::message_service::{validate_encryption, MessageService, Origin, SendError};
 use crate::http::{
     channel_for_read, double_option, non_empty, path_param, require, unread_view, ApiFailure,
     Authed,
@@ -91,14 +92,7 @@ fn default_kind() -> ChannelKind {
     ChannelKind::Public
 }
 
-// 不能依靠客户端过滤全局广播：私聊双方身份和私有群名单也属于会话数据。
-pub(crate) fn notify_channel(state: &AppState, channel: &Channel) {
-    let targets: Vec<_> = state.hub.online_client_ids().into_iter().filter(|id| {
-        state.store.member(id).is_some_and(|m| m.workspace_id == channel.workspace_id
-            && !m.disabled && (channel.kind == ChannelKind::Public || channel.member_ids.contains(id)))
-    }).collect();
-    state.hub.send_to_members(&targets, &ServerFrame::ChannelChanged { channel: channel.clone() });
-}
+pub(crate) use crate::dispatch::notify_channel;
 
 async fn create_channel(
     State(state): State<AppState>,
@@ -645,25 +639,40 @@ struct MessagesQuery {
     limit: Option<usize>,
 }
 
+fn executor_failure(error: crate::db_executor::ExecError) -> ApiFailure {
+    ApiFailure::new(
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        error.code(),
+        error.message(),
+    )
+}
+
 async fn list_messages(
     State(state): State<AppState>,
     Authed { member }: Authed,
     Path(channel_id): Path<String>,
     Query(q): Query<MessagesQuery>,
 ) -> Result<Json<MessagesResponse>, ApiFailure> {
-    let channel = channel_for_read(&state, &member, &path_param(Path(channel_id), "频道 id")?)?;
-    let (messages, has_more) = state
-        .store
-        .channel_messages(&channel.id, q.before_seq, q.limit.unwrap_or(50));
-    // 进频道即视为已读到这里
-    if let Some(last) = messages.last() {
-        state.store.advance_read(&member.id, &channel.id, last.seq);
-    }
-    Ok(Json(MessagesResponse {
-        channel_id: channel.id,
-        messages,
-        has_more,
-    }))
+    let worker = state.clone();
+    state
+        .db
+        .run(move || {
+            let channel = channel_for_read(&worker, &member, &path_param(Path(channel_id), "频道 id")?)?;
+            let (messages, has_more) = worker
+                .store
+                .channel_messages(&channel.id, q.before_seq, q.limit.unwrap_or(50));
+            // 进频道即视为已读到这里
+            if let Some(last) = messages.last() {
+                worker.store.advance_read(&member.id, &channel.id, last.seq);
+            }
+            Ok(Json(MessagesResponse {
+                channel_id: channel.id,
+                messages,
+                has_more,
+            }))
+        })
+        .await
+        .map_err(executor_failure)?
 }
 
 async fn list_replies(
@@ -671,14 +680,21 @@ async fn list_replies(
     Authed { member }: Authed,
     Path(message_id): Path<String>,
 ) -> Result<Json<Vec<Message>>, ApiFailure> {
-    let id = path_param(Path(message_id), "消息 id")?;
-    let message = state
-        .store
-        .message(&id)
-        .ok_or_else(|| ApiFailure::not_found("消息不存在"))?;
-    // 校验父消息所在频道的可见性——否则知道消息 id 就能读到私有频道的线程
-    channel_for_read(&state, &member, &message.channel_id)?;
-    Ok(Json(state.store.replies_to(&id)))
+    let worker = state.clone();
+    state
+        .db
+        .run(move || {
+            let id = path_param(Path(message_id), "消息 id")?;
+            let message = worker
+                .store
+                .message(&id)
+                .ok_or_else(|| ApiFailure::not_found("消息不存在"))?;
+            // 校验父消息所在频道的可见性——否则知道消息 id 就能读到私有频道的线程
+            channel_for_read(&worker, &member, &message.channel_id)?;
+            Ok(Json(worker.store.replies_to(&id)))
+        })
+        .await
+        .map_err(executor_failure)?
 }
 
 async fn post_message(
@@ -687,65 +703,24 @@ async fn post_message(
     Path(channel_id): Path<String>,
     Json(req): Json<PostMessageRequest>,
 ) -> Result<Json<Message>, ApiFailure> {
-    let channel = channel_for_post(
-        &state,
-        &member,
-        &path_param(Path(channel_id), "频道 id")?,
-    )?;
-    let blocks = dispatch::blocks_from_input(req.blocks.clone(), req.text.clone());
-    if blocks.is_empty() {
-        return Err(ApiFailure::bad_request("消息内容为空"));
-    }
-    // 加密频道只接受密文块：服务端不该看到明文，也不该让明文混进去
-    validate_encryption(&channel, &blocks)?;
-
-    // 幂等：同一 client_msg_id 重发直接返回已有消息
-    if let Some(cid) = &req.client_msg_id {
-        if let Some(existing) = state.store.message_by_client_id(&channel.id, cid) {
-            return Ok(Json(existing));
-        }
-    }
-
-    // 落库 + 收尾（解析 @ / 深度 / 附件 / 读游标 / 广播 / 唤醒 Agent）都在
-    // `dispatch::commit_message` 里——与 WS 发送路径共用同一份。
-    let message = dispatch::commit_message(
-        &state,
-        &member,
-        &channel,
-        &blocks,
-        req.reply_to.clone(),
-        req.client_msg_id.clone(),
-    )?;
-    state.store.audit(
-        Some(&member.workspace_id),
-        Some(&member.id),
-        echoteam_domain::store::action::MESSAGE_CREATE,
-        Some(("message", &message.id)),
-        Some(serde_json::json!({"channel": channel.id, "seq": message.seq})),
-    );
-    Ok(Json(message))
-}
-
-fn validate_encryption(channel: &Channel, blocks: &[Block]) -> Result<(), ApiFailure> {
-    let has_plain = blocks
-        .iter()
-        .any(|b| matches!(b, Block::Text { text } if !text.trim().is_empty()));
-    let has_cipher = blocks.iter().any(Block::is_encrypted);
-    if channel.encrypted {
-        if has_plain {
-            return Err(ApiFailure::bad_request(
-                "加密频道只接受密文块：请先在客户端用频道密钥加密",
-            ));
-        }
-        if !has_cipher && !blocks.iter().any(|b| matches!(b, Block::Attachment { .. })) {
-            return Err(ApiFailure::bad_request("加密频道至少需要一个密文块"));
-        }
-    } else if has_cipher {
-        return Err(ApiFailure::bad_request(
-            "非加密频道不接受密文块（接收方没有密钥）",
-        ));
-    }
-    Ok(())
+    let worker = state.clone();
+    state
+        .db
+        .run(move || {
+            let id = path_param(Path(channel_id), "频道 id")?;
+            MessageService::new(&worker)
+                .send(&member, &id, req, Origin::Http)
+                .map(Json)
+                .map_err(|error| match error {
+                    SendError::NotFound => ApiFailure::not_found("频道不存在"),
+                    SendError::Denied(d) => d.into(),
+                    SendError::Empty => ApiFailure::bad_request("消息内容为空"),
+                    SendError::Invalid(reason) => ApiFailure::bad_request(reason),
+                    SendError::Store(e) => e.into(),
+                })
+        })
+        .await
+        .map_err(executor_failure)?
 }
 
 #[derive(Deserialize)]
@@ -774,7 +749,7 @@ async fn edit_message(
     if req.blocks.is_empty() {
         return Err(ApiFailure::bad_request("消息内容为空"));
     }
-    validate_encryption(&channel, &req.blocks)?;
+    validate_encryption(&channel, &req.blocks).map_err(ApiFailure::bad_request)?;
     let mentions = state
         .store
         .resolve_mentions(&member.workspace_id, &req.blocks);

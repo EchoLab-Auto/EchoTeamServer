@@ -19,10 +19,14 @@ use super::Store;
 impl Store {
     /// 需要被唤起的 Agent：`(member_id, 是否因 @ 触发)`。
     pub fn agents_to_wake(&self, channel: &Channel, message: &Message) -> Vec<(Id, bool)> {
+        self.wake_targets(channel, &message.sender_id, message.mentioned_ids())
+    }
+
+    pub fn wake_targets(&self, channel: &Channel, sender: &str, mentions: &[Id]) -> Vec<(Id, bool)> {
         let mut out: Vec<(Id, bool)> = Vec::new();
 
         // ① 被 @ 的
-        for mentioned in message.mentioned_ids() {
+        for mentioned in mentions {
             let Some(m) = self.member(mentioned) else {
                 continue;
             };
@@ -35,7 +39,7 @@ impl Store {
         if channel.kind == ChannelKind::Dm {
             for mid in &channel.member_ids {
                 let Some(m) = self.member(mid) else { continue };
-                if m.kind != MemberKind::Agent || m.id == message.sender_id {
+                if m.kind != MemberKind::Agent || m.id == sender {
                     continue;
                 }
                 if !out.iter().any(|(id, _)| id == mid) {
@@ -61,7 +65,7 @@ impl Store {
             };
             for mid in &candidates {
                 let Some(m) = self.member(mid) else { continue };
-                if m.kind != MemberKind::Agent || m.id == message.sender_id {
+                if m.kind != MemberKind::Agent || m.id == sender {
                     continue;
                 }
                 if out.iter().any(|(id, _)| id == mid) {

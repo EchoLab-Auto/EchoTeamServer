@@ -26,6 +26,7 @@
 //!   长循环里自己检查；SDK 不会强制 abort 你的 future（那会丢掉清理逻辑）。
 //! - **重连在 SDK 里**：常驻 Agent 不该因为服务端重启就退出。
 
+mod buffer;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -303,6 +304,7 @@ impl TaskContext {
     /// 主动发一条完整消息（不依赖任务，常用于主动式 Agent 或 DM 补一句）。
     pub fn send_message(&self, channel_id: &str, blocks: Vec<Block>) -> anyhow::Result<()> {
         self.send(AgentInbound::SendMessage {
+            client_msg_id: None,
             channel_id: channel_id.to_string(),
             blocks,
             reply_to: None,
@@ -378,13 +380,22 @@ where
     let approvals: PendingApprovals = Arc::new(Mutex::new(HashMap::new()));
     let mut agent_info: Option<AgentInfo> = None;
 
+    let batch = std::env::var("ECHOTEAM_STREAM_BATCH").as_deref() != Ok("0");
+    let mut buffer = buffer::Buffer::default();
     loop {
         tokio::select! {
+            _ = buffer.deadline() => {
+                if let Some(frame) = buffer.flush() {
+                    sink.send(WsMessage::Text(serde_json::to_string(&frame)?)).await?;
+                }
+            }
             Some(frame) = out_rx.recv() => {
-                let json = serde_json::to_string(&frame)?;
-                if sink.send(WsMessage::Text(json)).await.is_err() {
-                    tracing::warn!("发送失败，连接可能已断开");
-                    break;
+                if let AgentInbound::Delta { task_id, .. } = &frame {
+                    if cancelled.lock().await.contains(task_id) { continue; }
+                }
+                let frames = if batch { buffer.push(frame) } else { [Some(frame), None] };
+                for item in frames.into_iter().flatten() {
+                    sink.send(WsMessage::Text(serde_json::to_string(&item)?)).await?;
                 }
             }
             incoming = stream.next() => {
@@ -421,6 +432,7 @@ where
                             }
                             Ok(AgentOutbound::Cancel { task_id }) => {
                                 tracing::info!(%task_id, "收到取消");
+                                buffer.cancel(&task_id);
                                 cancelled.lock().await.insert(task_id);
                             }
                             Ok(AgentOutbound::ApprovalDecision { call_id, approved, note, decided_by, .. }) => {
@@ -444,7 +456,11 @@ where
                             Ok(AgentOutbound::Members { request_id, members }) => {
                                 tracing::debug!(%request_id, count = members.len(), "成员响应");
                             }
-                            Ok(AgentOutbound::Error { code, message }) => {
+                            Ok(AgentOutbound::MessageAck { message_id, .. }) => {
+                                tracing::debug!(%message_id, "主动消息已落库");
+                            }
+                            Ok(AgentOutbound::MessageRejected { code, message, .. })
+                            | Ok(AgentOutbound::Error { code, message }) => {
                                 tracing::error!(%code, %message, "服务端错误");
                             }
                             Ok(AgentOutbound::Ping) => {

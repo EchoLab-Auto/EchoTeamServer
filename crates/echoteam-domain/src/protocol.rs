@@ -347,6 +347,8 @@ pub enum AgentInbound {
     /// 主动发言（不需要任务；`proactive` 能力或 DM 场景）。
     SendMessage {
         channel_id: Id,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_msg_id: Option<String>,
         blocks: Vec<Block>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply_to: Option<Id>,
@@ -389,10 +391,15 @@ pub enum AgentInbound {
 pub enum AgentOutbound {
     /// 鉴权成功，返回 Agent 自己的成员档案与可见频道。
     Registered {
+        #[serde(default)]
+        message_ack: bool,
         me: Member,
         channels: Vec<Channel>,
         server: ServerInfo,
     },
+    /// 仅响应带 client_msg_id 的主动消息，确认的是落库而非阅读或执行。
+    MessageAck { client_msg_id: String, channel_id: Id, message_id: Id, seq: u64 },
+    MessageRejected { client_msg_id: String, channel_id: Id, code: String, message: String },
     /// 派发任务。Agent 应当先回 `TaskAccept`（可选），再 `Begin`。
     Task { task: AgentTask },
     /// 取消任务（用户点了停止，或消息被删）。

@@ -130,6 +130,7 @@ Block 是 tagged union：
 | GET | `/api/channels` | 我可见的 `Channel[]` |
 | POST | `/api/channels` | `{name, topic?, kind?, member_ids?, team_id?}`（`team_id` 建的时候就带上归属子组织，一次校验落库） |
 | GET | `/api/channels/{id}/messages?before_seq=&limit=` | `{channel_id, messages, has_more}`（升序；拉取即标记已读） |
+| GET | `/api/channels/{id}/agent-tasks?limit=50` | `{tasks:[{task_id,trigger_message_id,agent_id,status,created_at,updated_at}]}`；频道读权限，按触发消息 seq 倒序，同消息按 agent_id 升序。默认 50，范围 1–100。时间为毫秒，不返回已撤回触发消息的任务，不推进已读。 |
 | POST | `/api/channels/{id}/messages` | `{blocks?, text?, reply_to?, client_msg_id?}` → `Message` |
 | PATCH | `/api/channels/{id}` | `{name?, topic?, pinned?, archived?}`（改名/归档需管理员） |
 | DELETE | `/api/channels/{id}` | 需管理员 |
@@ -240,13 +241,15 @@ POST /api/agents
 - `message_created` 先按 `seq` 插入；`block_delta` 把 `delta` **追加**到
   `blocks[block_index]` 的 `text`（下发的消息里只有正文等可见块）；
 - `message_state_changed` 只改状态，不重建消息；
-- `ack` 用 `client_msg_id` 对上本地乐观插入的气泡。
+- `ack` 只确认消息 ID；客户端按 `message_created` 或历史消息中的正式 `seq` 排序。HTTP 和 WS 重试同一次发送须复用 `client_msg_id`，去重范围为频道和发送者，首次写入为准。参见[可靠通信与恢复边界](reliability.md)。
 
 ---
 
 ## 3. Agent 网关 WS `/ws/agent`
 
 首帧必须是 `register`（10 秒超时），也支持 `/ws/agent?token=<token>`。
+
+仅当 `registered.message_ack` 为 true 时，主动发送可带非空 `client_msg_id`（最多 256 字节）。同一 Agent 在同一频道重试复用原 ID，首次落库为准；回执 `message_ack` 只确认消息记录，非附件、任务执行或用户阅读。`message_rejected` 表示本次请求未成功；超时或断线视为结果未知。旧端不带 ID 仍走原路径，无确认也不防重。
 
 ### Agent → 服务端（`AgentInbound`）
 
@@ -261,7 +264,7 @@ POST /api/agents
 { "type": "end", "task_id": "tsk_…" }
 { "type": "fail", "task_id": "tsk_…", "error": "上游超时" }
 { "type": "send_message", "channel_id": "chn_…", "blocks": [ {"type":"text","text":"我来了"} ],
-  "reply_to": null }
+  "reply_to": null, "client_msg_id": "agent-request-1" }
 // 附件同理：blocks 里放 {"type":"attachment", ...}（url 来自上面 POST /api/attachments）
 // 即可发图片 / 文件；消息落库时会把对应附件记录绑定到消息上。
 { "type": "query_history", "request_id": "hq-1", "channel_id": "chn_…",
@@ -280,7 +283,9 @@ POST /api/agents
 
 ```json
 { "type": "registered", "me": Member, "channels": Channel[],
-  "server": {"name":"EchoTeam","version":"0.1.0","protocol_version":1} }
+  "message_ack":true, "server": {"name":"EchoTeam","version":"0.1.0","protocol_version":1} }
+{ "type":"message_ack", "channel_id":"chn_…", "client_msg_id":"agent-request-1", "message_id":"msg_…", "seq":42 }
+{ "type":"message_rejected", "channel_id":"chn_…", "client_msg_id":"agent-request-2", "code":"empty", "message":"消息内容为空" }
 { "type": "task", "task": {
     "task_id": "tsk_…",
     "channel": Channel,

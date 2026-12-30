@@ -15,7 +15,7 @@
 //! 已经够快，且**中文子串匹配天然正确**。等真需要相关性排序时再上 FTS5 + 外部
 //! 分词器，那是另一件事。
 
-use rusqlite::Row;
+use rusqlite::{Row, TransactionBehavior};
 
 use crate::id::{mint, now_millis};
 use crate::model::{Block, Message, MessageMeta, MessageState};
@@ -65,6 +65,12 @@ pub struct NewMessage {
     pub meta: MessageMeta,
     /// 触发链深度（0 = 人类发言；Agent 回应时 = 触发消息 depth + 1）。
     pub depth: i32,
+}
+
+/// 仅首次插入者负责广播、唤醒等提交后操作。
+pub struct MessageWrite {
+    pub message: Message,
+    pub inserted: bool,
 }
 
 impl Store {
@@ -126,19 +132,6 @@ impl Store {
         .unwrap_or_default()
     }
 
-    /// 由客户端消息 id 找已落库的消息（重发幂等）。
-    pub fn message_by_client_id(&self, channel_id: &str, client_msg_id: &str) -> Option<Message> {
-        self.query_one(
-            &format!(
-                "SELECT {MESSAGE_COLS} FROM messages WHERE channel_id = ?1 AND client_msg_id = ?2"
-            ),
-            rusqlite::params![channel_id, client_msg_id],
-            map_message,
-        )
-        .ok()
-        .flatten()
-    }
-
     // ───────────────── 写 ─────────────────
 
     /// 追加消息：分配 seq、推进频道水位、更新最后活跃时间（同一事务）。
@@ -151,6 +144,35 @@ impl Store {
         state: MessageState,
         extra: NewMessage,
     ) -> Result<Message, StoreError> {
+        self.insert_message_once(workspace_id, channel_id, sender_id, blocks, state, extra)
+            .map(|write| write.message)
+    }
+
+    /// 有客户端 ID 时按频道和发送者去重；无 ID 时始终追加。
+    pub fn insert_message_once(
+        &self,
+        workspace_id: &str,
+        channel_id: &str,
+        sender_id: &str,
+        blocks: Vec<Block>,
+        state: MessageState,
+        extra: NewMessage,
+    ) -> Result<MessageWrite, StoreError> {
+        self.insert_with_dispatch(workspace_id, channel_id, sender_id, blocks, state, extra, &[], &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_with_dispatch(
+        &self,
+        workspace_id: &str,
+        channel_id: &str,
+        sender_id: &str,
+        blocks: Vec<Block>,
+        state: MessageState,
+        extra: NewMessage,
+        attachments: &[String],
+        targets: &[String],
+    ) -> Result<MessageWrite, StoreError> {
         // EchoTeam 是 QQ 式的输入 / 输出口：思考过程与工具调用是 Agent 的内部过程，
         // 不是聊天内容——任何入库路径都不落盘（不广播、不下发、不进历史）。
         let blocks: Vec<Block> = blocks.into_iter().filter(|b| !b.is_internal()).collect();
@@ -160,10 +182,22 @@ impl Store {
             None => None,
         };
         let mentions_json = to_json(&extra.meta.mentions)?;
-        let id = mint("msg");
-        let now = now_millis();
-        let client_msg_id = extra.meta.client_msg_id.clone();
-        let seq = self.tx(|tx| {
+        // 先取得 SQLite 写锁再查重，避免不同连接同时读到未命中后竞争升级锁。
+        self.tx_with_behavior(TransactionBehavior::Immediate, |tx| {
+            if let Some(cid) = &extra.meta.client_msg_id {
+                // 旧库可能已有重复：保留所有历史和 seq，重试稳定返回最早的一条。
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT {MESSAGE_COLS} FROM messages WHERE channel_id = ?1 \
+                     AND sender_id = ?2 AND client_msg_id = ?3 ORDER BY seq LIMIT 1"
+                ))?;
+                let mut rows = stmt.query(rusqlite::params![channel_id, sender_id, cid])?;
+                if let Some(row) = rows.next()? {
+                    let message = map_message(row)?;
+                    return Ok(MessageWrite { message, inserted: false });
+                }
+            }
+            let id = mint("msg");
+            let now = now_millis();
             let current: i64 = tx.query_row(
                 "SELECT last_seq FROM channels WHERE id = ?1",
                 [channel_id],
@@ -194,27 +228,36 @@ impl Store {
                     extra.reply_to,
                     agent_run_json,
                     mentions_json,
-                    client_msg_id,
+                    extra.meta.client_msg_id,
                     extra.depth as i64,
                 ],
             )?;
-            Ok(seq)
-        })?;
-
-        Ok(Message {
-            id,
-            channel_id: channel_id.to_string(),
-            seq: seq as u64,
-            sender_id: sender_id.to_string(),
-            blocks,
-            state,
-            created_at: now,
-            updated_at: now,
-            reply_to: extra.reply_to,
-            meta: extra.meta,
-            depth: extra.depth,
-            edited_at: None,
-            deleted_at: None,
+            for attachment in attachments {
+                tx.execute(
+                    "UPDATE attachments SET message_id=?1 WHERE id=?2 AND message_id IS NULL \
+                     AND workspace_id=?3 AND uploader_id=?4 AND (channel_id IS NULL OR channel_id=?5)",
+                    rusqlite::params![id, attachment, workspace_id, sender_id, channel_id],
+                )?;
+            }
+            for agent in targets {
+                super::tasks::enqueue(tx, &id, agent)?;
+            }
+            let message = Message {
+                id,
+                channel_id: channel_id.to_string(),
+                seq: seq as u64,
+                sender_id: sender_id.to_string(),
+                blocks,
+                state,
+                created_at: now,
+                updated_at: now,
+                reply_to: extra.reply_to,
+                meta: extra.meta,
+                depth: extra.depth,
+                edited_at: None,
+                deleted_at: None,
+            };
+            Ok(MessageWrite { message, inserted: true })
         })
     }
 
@@ -228,7 +271,9 @@ impl Store {
         block_index: usize,
         delta: &str,
     ) -> Result<(), StoreError> {
-        self.tx(|tx| {
+        use std::sync::atomic::Ordering::Relaxed;
+        let start = std::time::Instant::now();
+        let result = self.tx(|tx| {
             let raw: String = tx.query_row(
                 "SELECT blocks FROM messages WHERE id = ?1",
                 [message_id],
@@ -246,12 +291,27 @@ impl Store {
                 }
                 None => return Err(StoreError::NotFound(format!("块 {block_index}"))),
             }
+            let json = to_json(&blocks)?;
             tx.execute(
                 "UPDATE messages SET blocks = ?2, updated_at = ?3 WHERE id = ?1",
-                rusqlite::params![message_id, to_json(&blocks)?, now_millis()],
+                rusqlite::params![message_id, json, now_millis()],
             )?;
-            Ok(())
-        })
+            Ok(json.len() as u64)
+        });
+        let perf = &self.perf;
+        perf.delta_ns.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+        perf.delta_input_bytes.fetch_add(delta.len() as u64, Relaxed);
+        match result {
+            Ok(bytes) => {
+                perf.delta_json_bytes.fetch_add(bytes, Relaxed);
+                perf.delta_ok.fetch_add(1, Relaxed);
+                Ok(())
+            }
+            Err(err) => {
+                perf.delta_err.fetch_add(1, Relaxed);
+                Err(err)
+            }
+        }
     }
 
     /// 追加新块，返回下标。
@@ -564,6 +624,34 @@ mod tests {
     }
 
     #[test]
+    fn performance_counts_attempts_and_committed_bytes() {
+        let (store, ws, owner, channel) = setup();
+        let msg = store.insert_message(
+            &ws, &channel, &owner, vec![Block::text("")],
+            MessageState::Streaming, NewMessage::default(),
+        ).unwrap();
+        let before = store.performance();
+        store.apply_delta(&msg.id, 0, "中").unwrap();
+        store.apply_delta(&msg.id, 0, "\n").unwrap();
+        assert!(store.apply_delta(&msg.id, 1, "x").is_err());
+        let after = store.performance();
+        for key in ["lock_count", "tx_count"] {
+            assert_eq!(after[key], before[key].as_u64().unwrap() + 3);
+        }
+        assert_eq!(after["delta_ok"], 2);
+        assert_eq!(after["delta_err"], 1);
+        assert_eq!(after["delta_input_bytes"], 5);
+        let bytes = to_json(&[Block::text("中")]).unwrap().len()
+            + to_json(&[Block::text("中\n")]).unwrap().len();
+        assert_eq!(after["delta_json_bytes"], bytes);
+        for key in ["lock_wait_ns", "tx_ns", "delta_ns"] {
+            assert!(after[key].as_u64().unwrap() >= before[key].as_u64().unwrap());
+        }
+        let other = Store::in_memory().performance();
+        assert!(other.as_object().unwrap().values().all(|v| v == 0));
+    }
+
+    #[test]
     fn delta_and_blocks_roundtrip() {
         let (store, ws, owner, channel) = setup();
         let msg = store
@@ -670,6 +758,65 @@ mod tests {
         assert_eq!(recalled.seq, msg.seq, "seq 不能变，否则补拉会以为丢帧");
     }
 
+    fn send(store: &Store, ws: &str, channel: &str, sender: &str) -> MessageWrite {
+        let mut extra = NewMessage::default();
+        extra.meta.client_msg_id = Some("local-1".into());
+        store
+            .insert_message_once(ws, channel, sender, vec![Block::text("retry")], MessageState::Final, extra)
+            .unwrap()
+    }
+
+    #[test]
+    fn client_msg_id_is_sender_scoped() {
+        let (store, ws, owner, channel) = setup();
+        let bob = crate::model::Member::new_human("bob", "Bob").in_workspace(&ws);
+        store.add_member(&bob).unwrap();
+        let a = send(&store, &ws, &channel, &owner);
+        let b = send(&store, &ws, &channel, &bob.id);
+        assert!(a.inserted && b.inserted);
+        assert_ne!(a.message.id, b.message.id);
+        assert_eq!(send(&store, &ws, &channel, &bob.id).message.id, b.message.id);
+        assert_eq!(store.channel(&channel).unwrap().last_seq, 2);
+    }
+
+    #[test]
+    fn client_msg_id_concurrent_connections_and_legacy_duplicates() {
+        let path = std::env::temp_dir().join(format!("{}.sqlite", mint("retry")));
+        let store = Store::open(Some(path.clone())).unwrap();
+        let (ws, owner, ch) = store.bootstrap_workspace("T", "admin", "pw").unwrap();
+        let peer = Store::open(Some(path.clone())).unwrap();
+        let gate = std::sync::Barrier::new(2);
+        let race = |db: &Store| {
+            gate.wait();
+            send(db, &ws.id, &ch.id, &owner.id)
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let other = scope.spawn(|| race(&peer));
+            (race(&store), other.join().unwrap())
+        });
+        assert_ne!(a.inserted, b.inserted);
+        assert_eq!(a.message.id, b.message.id);
+        assert_eq!(store.channel(&ch.id).unwrap().last_seq, 1);
+        drop(peer);
+
+        // 模拟旧版本已落库的重复消息，重开后仍可独立读取。
+        let second = store.insert_message(&ws.id, &ch.id, &owner.id, vec![Block::text("old")],
+            MessageState::Final, NewMessage::default()).unwrap();
+        store.tx(|tx| {
+            tx.execute("UPDATE messages SET client_msg_id = 'local-1' WHERE id = ?1", [&second.id])?;
+            Ok(())
+        }).unwrap();
+        drop(store);
+        let reopened = Store::open(Some(path.clone())).unwrap();
+        let retry = send(&reopened, &ws.id, &ch.id, &owner.id);
+        assert!(!retry.inserted);
+        assert_eq!(retry.message.id, a.message.id);
+        assert_eq!(reopened.message(&second.id).unwrap().seq, 2);
+        assert_eq!(reopened.channel(&ch.id).unwrap().last_seq, 2);
+        drop(reopened);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn client_msg_id_is_idempotent_lookup() {
         let (store, ws, owner, channel) = setup();
@@ -678,7 +825,9 @@ mod tests {
         let msg = store
             .insert_message(&ws, &channel, &owner, vec![Block::text("hi")], MessageState::Final, extra)
             .unwrap();
-        let found = store.message_by_client_id(&channel, "local-1").unwrap();
+        let retry = send(&store, &ws, &channel, &owner);
+        assert!(!retry.inserted);
+        let found = retry.message;
         assert_eq!(found.id, msg.id);
         assert_eq!(found.meta.client_msg_id.as_deref(), Some("local-1"));
         // `message()` 现在一次查询就把 client_msg_id 带回来（之前是二次查询）

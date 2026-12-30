@@ -140,6 +140,7 @@ async fn run(socket: WebSocket, state: AppState, params: HashMap<String, String>
         if send(
             &mut sink,
             &AgentOutbound::Registered {
+                message_ack: true,
                 me,
                 channels,
                 server: (*state.server).clone(),
@@ -205,9 +206,23 @@ fn close_generation(state: &AppState, agent_id: &str, workspace_id: &str, genera
     tracing::info!(agent = %agent_id, generation, "Agent 连接关闭");
 }
 
+// 未 Begin 时没有可标记 Failed 的回复。只通知原发起人，不转发上游内部错误。
+fn notify_before_begin(state: &AppState, recipient: Option<&str>) {
+    if let Some(member_id) = recipient {
+        state.hub.send_to_member(
+            member_id,
+            &echoteam_domain::ServerFrame::error(
+                "agent_unreachable",
+                "消息已保存，但 Agent 在开始回复前中断。请先确认执行情况，避免重复操作。",
+            ),
+        );
+    }
+}
+
 fn finish_session(state: &AppState, agent_id: &str, workspace_id: &str) {
     let orphans = state.hub.take_tasks_of_agent(agent_id);
     for task in orphans {
+        record_status(state, &task.task_id, "interrupted");
         if let Some(message_id) = task.message_id {
             finish_failed(
                 &state,
@@ -215,6 +230,8 @@ fn finish_session(state: &AppState, agent_id: &str, workspace_id: &str) {
                 &message_id,
                 "Agent 连接已断开，任务中断",
             );
+        } else {
+            notify_before_begin(state, task.notify_on_failure.as_deref());
         }
     }
     // 该 Agent 的待审批请求全部作废（没人等待了）
@@ -247,6 +264,95 @@ fn err(code: &str, message: impl Into<String>) -> AgentOutbound {
     AgentOutbound::error(code, message)
 }
 
+// Hub 仍负责在途连接；持久化异常不能触发重复执行，启动恢复按结果未知处理。
+fn record_status(state: &AppState, task_id: &str, status: &str) {
+    if let Err(error) = state.store.set_task_status(task_id, status) {
+        tracing::error!(%task_id, %status, %error, "保存 Agent 任务状态失败");
+    }
+}
+
+fn post_agent_message(
+    state: &AppState,
+    agent_id: &str,
+    channel_id: &str,
+    blocks: Vec<Block>,
+    reply_to: Option<String>,
+    client_msg_id: Option<String>,
+) -> Result<(String, u64), AgentOutbound> {
+    if client_msg_id.as_ref().is_some_and(|id| id.trim().is_empty() || id.len() > 256) {
+        return Err(err("invalid_id", "client_msg_id 不能为空或超过 256 字节"));
+    }
+    let channel = state
+        .store
+        .channel(channel_id)
+        .ok_or_else(|| err("not_found", "频道不存在"))?;
+    // Agent 主动发言也要过权限：访客/加密频道规则同样适用
+    let member = state
+        .store
+        .member(agent_id)
+        .ok_or_else(|| err("unauthorized", "Agent 不存在"))?;
+    if channel.encrypted {
+        return Err(err(
+            "encrypted_channel",
+            "Agent 不能向加密频道发言（没有频道密钥）",
+        ));
+    }
+    crate::permissions::allow_post_channel(state, &member, &channel)
+        .map_err(|d| err(d.code, d.message))?;
+    // 思考 / 工具调用是内部过程，不进消息内容
+    let blocks: Vec<Block> = blocks.into_iter().filter(|b| !b.is_internal()).collect();
+    if blocks.is_empty() {
+        return Err(err("empty", "消息内容为空"));
+    }
+    let mentions = state.store.resolve_mentions(&channel.workspace_id, &blocks);
+    // Agent 发的附件块（`Block::Attachment`）同样要绑定到消息上：
+    // 与人类消息（`MessageService::send`）一致，否则附件记录里
+    // 的 `message_id` 永远为空，删消息时也找不到它。
+    let att_ids = crate::message_service::attachment_ids(&blocks);
+    let depth = match &reply_to {
+        Some(parent) => state
+            .store
+            .message(parent)
+            .map(|m| m.depth + 1)
+            .unwrap_or(1),
+        None => 1,
+    };
+    let write = state
+        .store
+        .insert_message_once(
+            &member.workspace_id,
+            channel_id,
+            agent_id,
+            blocks,
+            MessageState::Final,
+            echoteam_domain::store::NewMessage {
+                reply_to: reply_to.clone(),
+                meta: MessageMeta {
+                    agent_run: Some(echoteam_domain::model::AgentRunRef {
+                        agent_id: agent_id.to_string(),
+                        task_id: String::new(),
+                        model: None,
+                    }),
+                    mentions,
+                    client_msg_id,
+                },
+                depth,
+            },
+        )
+        .map_err(|e| err("store", e.to_string()))?;
+    let message = write.message;
+    if !write.inserted {
+        return Ok((message.id, message.seq));
+    }
+    if !att_ids.is_empty() {
+        state.store.bind_attachments(&message.id, &att_ids);
+    }
+    dispatch::announce_message(state, &message);
+    // Agent @ Agent：走同一套唤醒规则（深度上限在 dispatch 里把关）
+    dispatch::wake_agents(state, &channel, &message);
+    Ok((message.id, message.seq))
+}
+
 /// 处理一帧 Agent 上行消息。
 fn handle_agent_frame(
     state: &AppState,
@@ -258,9 +364,22 @@ fn handle_agent_frame(
 
     match frame {
         AgentInbound::Register { .. } => Err(err("already_registered", "连接已注册")),
-        AgentInbound::TaskAccept { .. } => Ok(()),
+        AgentInbound::TaskAccept { task_id } => {
+            let task = state.hub.task(&task_id).ok_or_else(|| err("unknown_task", "任务不存在"))?;
+            if task.agent_id != agent_id {
+                return Err(err("forbidden", "任务不属于该 Agent"));
+            }
+            if task.message_id.is_none() {
+                record_status(state, &task_id, "accepted");
+            }
+            Ok(())
+        }
         AgentInbound::Pong => Ok(()),
-        AgentInbound::Begin { task_id, blocks } => begin(state, agent_id, &task_id, blocks),
+        AgentInbound::Begin { task_id, blocks } => {
+            begin(state, agent_id, &task_id, blocks)?;
+            record_status(state, &task_id, "running");
+            Ok(())
+        }
         AgentInbound::Delta {
             task_id,
             block_index,
@@ -350,6 +469,7 @@ fn handle_agent_frame(
             dispatch::announce_state(state, &channel_id, &message_id, MessageState::Final);
             // 消息收尾后通知该频道的主动式旁听者与外部系统
             dispatch::publish_event(state, "message.final", message_payload(&updated));
+            record_status(state, &task_id, "completed");
             state.hub.finish_task(&task_id);
             bump_activity(state, agent_id);
             Ok(())
@@ -366,81 +486,29 @@ fn handle_agent_frame(
                         &message_id,
                         &format!("任务失败：{error}"),
                     );
+                } else {
+                    notify_before_begin(state, task.notify_on_failure.as_deref());
                 }
+                record_status(state, &task_id, "failed");
                 state.hub.finish_task(&task_id);
                 bump_activity(state, agent_id);
             }
             Ok(())
         }
-        AgentInbound::SendMessage {
-            channel_id,
-            blocks,
-            reply_to,
-        } => {
-            let channel = state
-                .store
-                .channel(&channel_id)
-                .ok_or_else(|| err("not_found", "频道不存在"))?;
-            // Agent 主动发言也要过权限：访客/加密频道规则同样适用
-            let member = state
-                .store
-                .member(agent_id)
-                .ok_or_else(|| err("unauthorized", "Agent 不存在"))?;
-            if channel.encrypted {
-                return Err(err(
-                    "encrypted_channel",
-                    "Agent 不能向加密频道发言（没有频道密钥）",
-                ));
-            }
-            crate::permissions::allow_post_channel(state, &member, &channel)
-                .map_err(|d| err(d.code, d.message))?;
-            // 思考 / 工具调用是内部过程，不进消息内容
-            let blocks: Vec<Block> = blocks.into_iter().filter(|b| !b.is_internal()).collect();
-            if blocks.is_empty() {
-                return Err(err("empty", "消息内容为空"));
-            }
-            let mentions = state.store.resolve_mentions(&channel.workspace_id, &blocks);
-            // Agent 发的附件块（`Block::Attachment`）同样要绑定到消息上：
-            // 与人类消息（`dispatch::post_message`）一致，否则附件记录里
-            // 的 `message_id` 永远为空，删消息时也找不到它。
-            let att_ids = dispatch::attachment_ids(&blocks);
-            let depth = match &reply_to {
-                Some(parent) => state
-                    .store
-                    .message(parent)
-                    .map(|m| m.depth + 1)
-                    .unwrap_or(1),
-                None => 1,
+        AgentInbound::SendMessage { channel_id, blocks, reply_to, client_msg_id } => {
+            let result = post_agent_message(state, agent_id, &channel_id, blocks, reply_to, client_msg_id.clone());
+            let Some(client_msg_id) = client_msg_id else { return result.map(|_| ()); };
+            let reply = match result {
+                Ok((message_id, seq)) => AgentOutbound::MessageAck {
+                    client_msg_id, channel_id, message_id, seq,
+                },
+                Err(AgentOutbound::Error { code, message }) => AgentOutbound::MessageRejected {
+                    client_msg_id, channel_id, code, message,
+                },
+                Err(other) => return Err(other),
             };
-            let message = state
-                .store
-                .insert_message(
-                    &member.workspace_id,
-                    &channel_id,
-                    agent_id,
-                    blocks,
-                    MessageState::Final,
-                    echoteam_domain::store::NewMessage {
-                        reply_to: reply_to.clone(),
-                        meta: MessageMeta {
-                            agent_run: Some(echoteam_domain::model::AgentRunRef {
-                                agent_id: agent_id.to_string(),
-                                task_id: String::new(),
-                                model: None,
-                            }),
-                            mentions,
-                            client_msg_id: None,
-                        },
-                        depth,
-                    },
-                )
-                .map_err(|e| err("store", e.to_string()))?;
-            if !att_ids.is_empty() {
-                state.store.bind_attachments(&message.id, &att_ids);
-            }
-            dispatch::announce_message(state, &message);
-            // Agent @ Agent：走同一套唤醒规则（深度上限在 dispatch 里把关）
-            dispatch::wake_agents(state, &channel, &message);
+            // 仍持有此连接的 lifecycle 锁，回执不会发给接管的新连接。
+            state.hub.send_to_agent(agent_id, &reply);
             Ok(())
         }
         AgentInbound::QueryHistory {
@@ -760,6 +828,7 @@ mod tests {
                 agent_id: agent.id.clone(),
                 channel_id: general.id.clone(),
                 trigger_message_id: String::new(),
+                notify_on_failure: None,
                 message_id: None,
                 block_slots: Vec::new(),
             },

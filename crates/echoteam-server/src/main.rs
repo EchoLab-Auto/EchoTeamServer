@@ -10,6 +10,7 @@
 
 mod bootstrap;
 mod config;
+mod db_executor;
 mod dispatch;
 mod http;
 mod http_admin;
@@ -20,6 +21,7 @@ mod http_media;
 mod http_teams;
 mod http_updates;
 mod hub;
+mod message_service;
 mod migrate;
 mod permissions;
 mod push;
@@ -135,6 +137,7 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let app_state = AppState::new(store, Hub::new(), auth, config.clone(), vapid);
+    app_state.db.monitor();
     http_media::ensure_identity_table(&app_state);
 
     // 后台任务（失败只记日志，不拖垮主服务）
@@ -195,6 +198,8 @@ async fn main() -> anyhow::Result<()> {
         .parse()
         .map_err(|e| anyhow::anyhow!("监听地址 {} 非法: {e}", config.bind))?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    // 绑定成功后、接受首个连接前截取上一进程的未派发任务。
+    dispatch::spawn_recovery(app_state.clone())?;
     tracing::info!(
         %addr,
         version = env!("CARGO_PKG_VERSION"),

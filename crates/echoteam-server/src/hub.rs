@@ -33,17 +33,29 @@ fn outbox<T>() -> (Outbox<T>, watch::Receiver<bool>, mpsc::Receiver<T>) {
     (Outbox { queue, stop }, signal, rx)
 }
 
+enum Delivery {
+    Queued,
+    Unreachable,
+    Congested,
+}
+
 impl<T> Outbox<T> {
     fn push(&self, frame: T) -> bool {
-        if *self.stop.borrow() { return false; }
+        matches!(self.try_push(frame), Delivery::Queued)
+    }
+
+    fn try_push(&self, frame: T) -> Delivery {
+        if *self.stop.borrow() {
+            return Delivery::Unreachable;
+        }
         match self.queue.try_send(frame) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
+            Ok(()) => Delivery::Queued,
+            Err(mpsc::error::TrySendError::Closed(_)) => Delivery::Unreachable,
             Err(mpsc::error::TrySendError::Full(_)) => {
                 if !self.stop.send_replace(true) {
                     tracing::warn!(frame = std::any::type_name::<T>(), "下行队列超限，关闭慢连接以触发重新同步");
                 }
-                false
+                Delivery::Congested
             }
         }
     }
@@ -70,6 +82,8 @@ pub struct TaskState {
     pub channel_id: Id,
     /// 触发任务的消息。
     pub trigger_message_id: Id,
+    /// 仅显式触发者接收 Begin 前的失败提示；后台订阅不打扰发言人。
+    pub notify_on_failure: Option<Id>,
     /// `Begin` 之后才有：产出的那条流式消息。
     pub message_id: Option<Id>,
     /// Agent 侧块下标 → 存储侧块下标（`None` = 思考 / 工具等内部过程块，已丢弃不落库）。
@@ -84,6 +98,9 @@ struct HubInner {
     clients: HashMap<u64, ClientConn>,
     agents: HashMap<Id, AgentConn>,
     tasks: HashMap<String, TaskState>,
+    dispatch_ok: u64,
+    dispatch_unreachable: u64,
+    dispatch_congested: u64,
 }
 
 #[derive(Debug)]
@@ -273,10 +290,59 @@ impl Hub {
     // 投递和登记不可被断开/接管分割。
     pub fn dispatch_task(&self, task: TaskState, frame: AgentOutbound) -> bool {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let Some(conn) = inner.agents.get(&task.agent_id) else { return false };
-        if !conn.tx.push(frame) { return false; }
-        inner.tasks.insert(task.task_id.clone(), task);
-        true
+        let result = match inner.agents.get(&task.agent_id) {
+            Some(conn) => conn.tx.try_push(frame),
+            None => Delivery::Unreachable,
+        };
+        match result {
+            Delivery::Queued => {
+                inner.tasks.insert(task.task_id.clone(), task);
+                inner.dispatch_ok += 1;
+                true
+            }
+            Delivery::Unreachable => {
+                inner.dispatch_unreachable += 1;
+                false
+            }
+            Delivery::Congested => {
+                inner.dispatch_congested += 1;
+                false
+            }
+        }
+    }
+
+    /// 实例累计派发结果（成功仅指入队）和瞬时负载。在线口径同 stats，容量含突发缓冲。
+    pub fn performance(&self) -> serde_json::Value {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut used = 0;
+        let mut capacity = 0;
+        let mut max_used = 0;
+        for conn in inner.agents.values() {
+            let queue = &conn.tx.queue;
+            let depth = queue.max_capacity() - queue.capacity();
+            capacity += queue.max_capacity();
+            used += depth;
+            max_used = max_used.max(depth);
+        }
+        let (ok, unreachable, congested) = (
+            inner.dispatch_ok,
+            inner.dispatch_unreachable,
+            inner.dispatch_congested,
+        );
+        let online = inner.agents.len();
+        let active = inner.tasks.len();
+        drop(inner);
+        serde_json::json!({
+            "dispatch_total": ok + unreachable + congested,
+            "dispatch_ok": ok,
+            "dispatch_unreachable": unreachable,
+            "dispatch_congested": congested,
+            "online_agents": online,
+            "agent_queue_used": used,
+            "agent_queue_capacity": capacity,
+            "agent_queue_max_used": max_used,
+            "active_tasks": active,
+        })
     }
 
     pub fn task(&self, task_id: &str) -> Option<TaskState> {
@@ -431,5 +497,63 @@ mod delivery_tests {
         assert!(*stop.borrow());
         rx.try_recv().unwrap();
         assert!(!hub.send_to_agent("a", &AgentOutbound::Ping));
+    }
+
+    fn dispatch(hub: &Hub, agent: &str) -> bool {
+        let task = TaskState {
+            task_id: "private-task".into(),
+            agent_id: agent.into(),
+            channel_id: "private-channel".into(),
+            trigger_message_id: "private-trigger".into(),
+            notify_on_failure: None,
+            message_id: None,
+            block_slots: vec![],
+        };
+        hub.dispatch_task(task, AgentOutbound::Ping)
+    }
+
+    #[test]
+    fn performance_is_instance_local_and_tracks_live_load() {
+        let hub = Hub::new();
+        let (_, _, mut rx) = hub.register_agent("a", Default::default());
+        let (generation, _, _other) = hub.register_agent("b", Default::default());
+        assert!(hub.send_to_agent("b", &AgentOutbound::Ping));
+        assert!(dispatch(&hub, "a"));
+        assert_eq!(hub.performance(), serde_json::json!({
+            "dispatch_total": 1, "dispatch_ok": 1, "dispatch_unreachable": 0,
+            "dispatch_congested": 0, "online_agents": 2, "agent_queue_used": 2,
+            "agent_queue_capacity": 2 * (OUTBOX_CAPACITY + BURST),
+            "agent_queue_max_used": 1, "active_tasks": 1,
+        }));
+        assert_eq!(Hub::new().performance()["dispatch_total"], 0);
+        rx.try_recv().unwrap();
+        assert!(hub.unregister_agent("b", generation));
+        assert_eq!(hub.performance()["agent_queue_used"], 0);
+        assert_eq!(hub.performance()["active_tasks"], 1);
+        hub.finish_task("private-task").unwrap();
+        assert_eq!(hub.performance()["active_tasks"], 0);
+        assert_eq!(hub.performance()["dispatch_ok"], 1);
+    }
+
+    #[test]
+    fn dispatch_distinguishes_full_from_missing_closed_or_stopped() {
+        let hub = Hub::new();
+        assert!(!dispatch(&hub, "missing"));
+        let (_, _, rx) = hub.register_agent("closed", Default::default());
+        drop(rx);
+        assert!(!dispatch(&hub, "closed"));
+        let (_, stop, _rx) = hub.register_agent("slow", Default::default());
+        for _ in 0..OUTBOX_CAPACITY + BURST {
+            assert!(hub.send_to_agent("slow", &AgentOutbound::Ping));
+        }
+        assert!(!dispatch(&hub, "slow"));
+        assert!(*stop.borrow());
+        assert!(!dispatch(&hub, "slow"));
+        let stats = hub.performance();
+        assert_eq!(stats["dispatch_total"], 4);
+        assert_eq!(stats["dispatch_congested"], 1);
+        assert_eq!(stats["dispatch_unreachable"], 3);
+        assert_eq!(stats["dispatch_ok"], 0);
+        assert_eq!(stats["active_tasks"], 0);
     }
 }

@@ -13,6 +13,9 @@ use crate::releases::ReleaseStore;
 /// 每个 handler 都拿这一份 `Clone`（内部全是 `Arc` / 廉价复制）。
 #[derive(Clone)]
 pub struct AppState {
+    pub db: Arc<crate::db_executor::Executor>,
+    pub sends: Arc<crate::message_service::SendMetrics>,
+    pub metrics_owner: Option<String>,
     pub store: Arc<Store>,
     pub hub: Arc<Hub>,
     pub auth: Arc<TokenAuthority>,
@@ -43,6 +46,11 @@ impl AppState {
         let uploads_dir = config.data_dir.join("uploads");
         let releases = ReleaseStore::open(config.releases_path());
         Self {
+            db: Arc::new(crate::db_executor::Executor::new(
+                std::env::var("ECHOTEAM_DB_OFFLOAD").as_deref() != Ok("0"),
+            )),
+            sends: Arc::default(),
+            metrics_owner: std::env::var("ECHOTEAM_METRICS_OWNER_ID").ok().filter(|id| !id.is_empty()),
             store: Arc::new(store),
             hub: Arc::new(hub),
             auth: Arc::new(auth),
